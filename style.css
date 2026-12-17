@@ -103,3 +103,5 @@ button.link.small{font-size:12px;padding:4px 0}
 .iphone summary{cursor:pointer;color:var(--acc)}
 .iphone ol{margin:6px 0 0;padding-left:18px}
 #overlay.drawing{cursor:crosshair;touch-action:none}
+.acts .warn{color:#f59e0b}
+.slot{background-size:contain}
