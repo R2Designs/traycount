@@ -107,6 +107,7 @@ async function listCams() {
   devs.forEach((d, i) => sel.add(new Option((/iphone/i.test(d.label) ? '📱 ' : '') + (d.label || `Camera ${i + 1}`), d.deviceId)));
   if (camId) sel.value = camId;
   $('#iphoneHelp').hidden = devs.some((d) => /iphone/i.test(d.label));
+  $('#chromeNote').hidden = !(/Chrome\//.test(navigator.userAgent) && /Macintosh/.test(navigator.userAgent));
 }
 
 // ---------------- vision ----------------
