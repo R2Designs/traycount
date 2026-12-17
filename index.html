@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrayCount — camera checkout (trial)</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>TrayCount <small>camera checkout · trial</small></h1>
+  <span id="status">Starting…</span>
+</header>
+
+<main>
+  <section class="cam">
+    <div class="stage">
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div id="hint" class="hint"></div>
+    </div>
+    <div class="controls">
+      <select id="camSel" title="Camera"></select>
+      <button id="calib" class="primary">Calibrate empty tray</button>
+      <label>Background sensitivity
+        <input type="range" id="diff" min="20" max="220" step="5"><output id="diffOut"></output>
+      </label>
+      <label>Match strictness
+        <input type="range" id="match" min="0.40" max="0.95" step="0.01"><output id="matchOut"></output>
+      </label>
+      <label class="chk"><input type="checkbox" id="ignoreEdge"> Ignore things touching the edge (hands)</label>
+      <label class="chk"><input type="checkbox" id="showMask"> Show what the camera sees as "objects"</label>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card bill">
+      <div class="label">Total</div>
+      <div class="total" id="total">₹0</div>
+      <ul id="billList"></ul>
+      <div id="phoneLink" class="muted"></div>
+    </div>
+
+    <div class="card">
+      <h2>Inventory</h2>
+      <div class="scanbox">
+        <button id="scanBtn" class="primary">📷 Scan MRP label</button>
+        <span class="muted">Hold the back label close to the camera, then press it.</span>
+        <div id="scanResult" hidden>
+          <img id="scanImg" alt="">
+          <div class="muted" id="scanInfo"></div>
+          <details><summary>Text it read</summary><pre id="scanText"></pre></details>
+        </div>
+      </div>
+      <form id="addForm">
+        <input id="newName" placeholder="Item name (e.g. AC remote)" required>
+        <input id="newPrice" type="number" step="0.01" min="0" placeholder="Price" required>
+        <button class="primary">Add</button>
+      </form>
+      <ul id="invList"></ul>
+      <div class="row">
+        <button id="exportBtn">Export inventory</button>
+        <label class="btn">Import<input type="file" id="importFile" accept="application/json" hidden></label>
+      </div>
+    </div>
+
+    <div class="card help">
+      <h2>How to use</h2>
+      <ol>
+        <li>Point the camera at the tray. Keep the tray <b>empty</b> and press <b>Calibrate empty tray</b>.</li>
+        <li>Add an item with its price, put <b>only that item</b> on the tray, and press <b>Teach</b>. It takes 5 photos, so turn the item a bit between shots. Teach it 2–3 times in different positions.</li>
+        <li>Do the same for every item, then put several items on the tray. Leave a small gap between them.</li>
+        <li>If something's wrong, turn on "Show what the camera sees" and adjust the sensitivity. If the light changed, calibrate again.</li>
+      </ol>
+    </div>
+  </aside>
+</main>
+
+<div id="toast"></div>
+
+<!-- TensorFlow.js + MobileNet v2 (small). Downloaded once, then cached by the browser. -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<!-- OCR (Tesseract.js) is loaded only when you first press "Scan MRP label" -->
+<script src="mrp.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

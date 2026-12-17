@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrayCount — Bill</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f1115;color:#e8eaef;display:flex;flex-direction:column}
+  .top{padding:28px 20px 16px;text-align:center;border-bottom:1px solid #2a2f3a}
+  .lbl{color:#8b93a3;font-size:13px;text-transform:uppercase;letter-spacing:.08em}
+  .total{font-size:64px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:4px}
+  ul{list-style:none;margin:0;padding:8px 20px;flex:1}
+  li{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px dashed #2a2f3a;font-size:18px}
+  li.unk{color:#f59e0b}
+  .foot{padding:12px 20px;color:#8b93a3;font-size:12px;text-align:center}
+  .off{color:#f87171}
+</style>
+</head>
+<body>
+  <div class="top"><div class="lbl">Total</div><div class="total" id="total">—</div></div>
+  <ul id="list"></ul>
+  <div class="foot" id="foot">Connecting…</div>
+<script>
+  const fmt = (c, v) => c + (Math.round(v * 100) / 100).toLocaleString('en-IN');
+  let lastTs = -1;
+  async function poll() {
+    try {
+      const r = await fetch('/api/bill', { cache: 'no-store' });
+      const b = await r.json();
+      document.getElementById('foot').textContent = b.ts ? 'Live · updated ' + new Date(b.ts).toLocaleTimeString() : 'Waiting for the counter…';
+      document.getElementById('foot').className = 'foot';
+      if (b.ts !== lastTs) {
+        lastTs = b.ts;
+        const c = b.currency || '₹';
+        document.getElementById('total').textContent = fmt(c, b.total || 0);
+        const ul = document.getElementById('list'); ul.innerHTML = '';
+        for (const l of b.items || []) {
+          const li = document.createElement('li');
+          const a = document.createElement('span'); a.textContent = l.name + (l.qty > 1 ? ' × ' + l.qty : '');
+          const p = document.createElement('span'); p.textContent = fmt(c, l.price * l.qty);
+          li.append(a, p); ul.append(li);
+        }
+        if (b.unknown) { const li = document.createElement('li'); li.className = 'unk'; li.textContent = '⚠ ' + b.unknown + ' item(s) not recognised'; ul.append(li); }
+      }
+    } catch (e) {
+      const f = document.getElementById('foot'); f.textContent = 'Lost connection to the counter'; f.className = 'foot off';
+    }
+    setTimeout(poll, 700);
+  }
+  poll();
+</script>
+</body>
+</html>
