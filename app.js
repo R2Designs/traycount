@@ -246,38 +246,13 @@ async function tick() {
 }
 async function pauseLoop() { paused = true; while (busy) await sleep(20); }
 
-// ---------------- teaching ----------------
-function makeSample(e, b) {
-  const tc = document.createElement('canvas'); tc.width = tc.height = 56;
-  tc.getContext('2d').drawImage(crop, 0, 0, 56, 56);   // crop canvas holds the last embedded item
-  return { ...packEmb(e), a: b ? b.area / N : null, t: tc.toDataURL('image/jpeg', 0.7), e };
-}
-// "+ Photos" on an item already in the inventory: hold it in the box, 5 photos
-async function teach(it, shots = 5) {
-  if (!model) return toast('Model still loading…');
-  await pauseLoop();
-  try {
-    for (let k = 0; k < shots; k++) {
-      hint(`Adding photos of "${it.name}": ${k + 1}/${shots}. Hold it in the box and turn it a little.`);
-      await sleep(800);
-      snap();
-      octx.clearRect(0, 0, overlay.width, overlay.height);
-      const r = guideRect();
-      drawGuide(r, '#2f7cf6', `${k + 1}/${shots}`);
-      const { e } = await embedRect(r);
-      it.samples.push(makeSample(e, null));
-    }
-    save(); renderInv(); toast(`"${it.name}" now has ${it.samples.length} photos`);
-  } finally { hint(''); lastSig = committedSig = null; paused = false; }
-}
-
-// ---------------- Add stock flow: hold the product up to the camera and turn it ----------------
-// No tray needed. Whatever is inside the guide box is the product. A photo is kept automatically
-// whenever the view is steady AND shows an angle it hasn't seen yet. Confidence = how well the photos
-// it already has can recognise the angles you're showing now (plus enough different photos).
-const GUIDE = 0.62, NEW_VIEW = 0.92, KNOWN = 0.82, MIN_PHOTOS = 5, WINDOW = 20, MAX_PHOTOS = 30, CAP_GAP_MS = 350;
+// ---------------- Add stock flow: one FRONT photo + one BACK photo, then name + MRP ----------------
+// No tray needed: hold the product inside the guide box (phone back camera is fine).
+// Each photo is the sharpest of a few frames. From that one photo we also store zoomed-in
+// versions, because at checkout the product looks smaller on the tray than in your hand.
+const GUIDE = 0.62, ZOOMS = [1, 0.85, 0.7];
 const newDraft = () => ({ id: uid(), name: '', price: 0, samples: [] });
-let lastCap = 0, sharpRef = 0, recent = [], lastSaved = null, conf = 0, lookalike = null;
+let lookalike = null;
 draft = newDraft();
 
 const dot = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d += a[i] * b[i]; return d; };
@@ -285,8 +260,7 @@ function guideRect() {
   const vw = frameCv.width, vh = frameCv.height, s = Math.min(vw, vh) * GUIDE;
   return { x: (vw - s) / 2, y: (vh - s) / 2, w: s, h: s };
 }
-// contrast: is there something with detail in the box? (a blank wall has almost none)
-// sharpness: edge strength, drops when the product is moving fast and the photo is blurred
+// contrast: is something with detail in the box? sharpness: edge strength (drops with motion blur)
 function boxQuality(r) {
   const Z = 96; sctx.drawImage(frameCv, r.x, r.y, r.w, r.h, 0, 0, Z, Z);
   const d = sctx.getImageData(0, 0, Z, Z).data, g = new Float32Array(Z * Z);
@@ -296,13 +270,6 @@ function boxQuality(r) {
   let e = 0;
   for (let y = 1; y < Z - 1; y++) for (let x = 1; x < Z - 1; x++) { const i = y * Z + x; e += Math.abs(4 * g[i] - g[i - 1] - g[i + 1] - g[i - Z] - g[i + Z]); }
   return { contrast, sharp: e / ((Z - 2) * (Z - 2)) };
-}
-function setCap(text, cls = '') { const el = $('#capState'); el.textContent = text; el.className = 'capstate ' + cls; }
-function setConf(p) {
-  conf = p;
-  $('#confBar span').style.width = p + '%';
-  $('#confBar').className = 'confbar ' + (p >= 90 ? 'good' : p >= 60 ? 'mid' : '');
-  $('#confPct').textContent = draft.samples.length ? p + '%' : '';
 }
 function drawGuide(r, color, label) {
   const lw = Math.max(3, overlay.width / 300), fs = Math.max(14, overlay.width / 50);
@@ -315,80 +282,110 @@ function drawGuide(r, color, label) {
   octx.fillStyle = '#000'; octx.fillText(label, r.x + 7, ty + fs + 2);
 }
 function bestSim(e, samples) { let m = 0; for (const s of samples) { const d = dot(e, s.e); if (d > m) m = d; } return m; }
-function findLookalike() {
-  // which saved product do this product's photos resemble most? (checkout might mix them up)
+function findLookalike(samples, skipId) {
   let best = null, bestV = 0;
   for (const it of state.items) {
-    if (!it.samples.length) continue;
-    let tot = 0; for (const s of draft.samples) tot += bestSim(s.e, it.samples);
-    const v = tot / draft.samples.length;
+    if (it.id === skipId || !it.samples.length) continue;
+    let tot = 0; for (const s of samples) tot += bestSim(s.e, it.samples);
+    const v = tot / samples.length;
     if (v > bestV) { bestV = v; best = it; }
   }
   return bestV >= 0.80 ? { item: best, v: bestV } : null;
 }
+const nextSide = () => (!draft.samples.some((s) => s.side === 'front') ? 'front' : !draft.samples.some((s) => s.side === 'back') ? 'back' : null);
+
+// live view: just the guide box (no automatic photos)
 async function addTick() {
   snap();
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  const r = guideRect();
-  const q = boxQuality(r);
-  if (q.contrast < 14) {
-    drawGuide(r, '#ffffff', null);
-    return setCap(lastSaved ? `Saved "${lastSaved}" ✓ Show the next product inside the box.` : 'Hold the product inside the box.', lastSaved ? 'good' : '');
+  const side = nextSide();
+  drawGuide(guideRect(), side ? '#ffffff' : '#22c55e', side ? `Show the ${side.toUpperCase()}` : 'Front + back ✓');
+}
+// take the sharpest of 4 frames over ~0.5 s, embed it at 3 zoom levels
+async function capturePhoto(side) {
+  let best = null;
+  for (let k = 0; k < 4; k++) {
+    snap(); const r = guideRect(), q = boxQuality(r);
+    if (!best || q.sharp > best.q.sharp) {
+      const c = document.createElement('canvas'); c.width = c.height = 320;
+      c.getContext('2d').drawImage(frameCv, r.x, r.y, r.w, r.h, 0, 0, 320, 320);
+      best = { q, c };
+    }
+    await sleep(130);
   }
-  const { e } = await embedRect(r);
-  sharpRef = Math.max(q.sharp, sharpRef * 0.97);          // remembers how sharp a still photo is
-  const steady = q.sharp >= sharpRef * 0.55;              // much blurrier than that = moving too fast
-  // right after saving, wait until a different product is shown
-  if (lastSaved) {
-    const prev = state.items[0];
-    if (prev && bestSim(e, prev.samples) > 0.80) { drawGuide(r, '#22c55e', 'Saved ✓'); return setCap(`Saved "${lastSaved}" ✓ Show the next product.`, 'good'); }
-    lastSaved = null;
+  if (best.q.contrast < 14) return null;                 // blank wall / nothing in the box
+  const out = [];
+  for (const z of ZOOMS) {
+    const s = 320 * z, o = (320 - s) / 2;
+    cctx.drawImage(best.c, o, o, s, s, 0, 0, CROP, CROP);
+    const t = tf.tidy(() => { const e = model.infer(crop, true).squeeze(); return e.div(e.norm()); });
+    const e = new Float32Array(await t.data()); t.dispose();
+    out.push({ ...packEmb(e), a: null, e, side, t: null });
   }
-  const n0 = draft.samples.length;
-  let near = bestSim(e, draft.samples);
-  if (steady && (n0 === 0 || near < NEW_VIEW) && n0 < MAX_PHOTOS && performance.now() - lastCap > CAP_GAP_MS) {
-    draft.samples.push(makeSample(e, null)); lastCap = performance.now(); near = 1; renderDraft();
-    if (draft.samples.length % 3 === 0) lookalike = findLookalike();
-  }
-  if (steady) { recent.push(near); if (recent.length > WINDOW) recent.shift(); }
-  const n = draft.samples.length;
-  // confidence = share of the last few seconds of views it already recognises,
-  // scaled down until it has watched long enough, capped until it has enough different photos
-  const coverage = recent.length ? recent.filter((v) => v >= KNOWN).length / recent.length : 0;
-  let p = Math.round(100 * coverage * Math.min(1, recent.length / WINDOW));
-  if (n < MIN_PHOTOS) p = Math.min(p, 50 + n * 6);
-  if (lookalike) p = Math.min(p, 70);
-  setConf(p);
-  const dup = $('#dupNote');
-  if (lookalike) { dup.hidden = false; dup.textContent = `⚠ Looks a lot like "${lookalike.item.name}" (MRP ${money(lookalike.item.price)}). If it's the same product, don't save it again. If it's different, show more of the sides that differ.`; }
-  else dup.hidden = true;
-  const color = p >= 90 ? '#22c55e' : !steady ? '#f59e0b' : '#2f7cf6';
-  drawGuide(r, color, `${n} photos · ${p}%`);
-  if (!steady) setCap('Too blurry. Turn it a little slower…');
-  else if (p >= 90) setCap('✓ Got it. I can recognise this product. Type the name and MRP, then Save.', 'good');
-  else if (n < MIN_PHOTOS) setCap(`Learning… turn it to show other sides (${n}/${MIN_PHOTOS} views).`);
-  else setCap(`Learning ${p}%: keep turning it, show the front, back and sides.`);
+  const tc = document.createElement('canvas'); tc.width = tc.height = 120;
+  tc.getContext('2d').drawImage(best.c, 0, 0, 120, 120);
+  out[0].t = tc.toDataURL('image/jpeg', 0.75);        // one visible photo per side
+  return out;
+}
+function makeSample(e, b) {   // used by checkout-side code paths that still pass a tray blob
+  const tc = document.createElement('canvas'); tc.width = tc.height = 56;
+  tc.getContext('2d').drawImage(crop, 0, 0, 56, 56);
+  return { ...packEmb(e), a: b ? b.area / N : null, t: tc.toDataURL('image/jpeg', 0.7), e };
+}
+async function takeSide(side) {
+  if (!model) return toast('Model still loading…');
+  const btn = $('#wShot'); btn.disabled = true;
+  await pauseLoop();
+  try {
+    const shots = await capturePhoto(side);
+    if (!shots) return toast('Nothing in the box. Hold the product inside the dashed box.');
+    draft.samples = draft.samples.filter((s) => s.side !== side).concat(shots);
+    lookalike = findLookalike(draft.samples, draft.id);
+    renderDraft();
+  } finally { paused = false; btn.disabled = false; }
 }
 function renderDraft() {
-  const strip = $('#wStrip'); strip.innerHTML = '';
-  draft.samples.slice(-15).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
-  if (!draft.samples.length) setConf(0);
+  for (const side of ['front', 'back']) {
+    const s = draft.samples.find((x) => x.side === side && x.t);
+    const slot = $('#slot-' + side);
+    slot.style.backgroundImage = s ? `url(${s.t})` : '';
+    slot.classList.toggle('done', !!s);
+  }
+  const side = nextSide();
+  $('#wShot').textContent = side ? `📷 Take ${side} photo` : '✓ Both photos taken';
+  $('#wShot').disabled = !side;
+  setCap(side === 'front' ? 'Hold the FRONT of the product inside the box, then tap the button.'
+    : side === 'back' ? 'Now turn it around: hold the BACK inside the box, then tap.'
+    : '✓ Photos done. Type the name and MRP, then Save.', side ? '' : 'good');
+  const dup = $('#dupNote');
+  if (lookalike) { dup.hidden = false; dup.textContent = `⚠ Looks a lot like "${lookalike.item.name}" (MRP ${money(lookalike.item.price)}). If it's the same product, don't save it again.`; }
+  else dup.hidden = true;
 }
-function resetDraft() { draft = newDraft(); recent = []; sharpRef = 0; lookalike = null; $('#dupNote').hidden = true; renderDraft(); }
+function setCap(text, cls = '') { const el = $('#capState'); el.textContent = text; el.className = 'capstate ' + cls; }
+function resetDraft() { draft = newDraft(); lookalike = null; renderDraft(); }
 function saveDraft() {
   const name = $('#wName').value.trim(), price = +$('#wPrice').value;
-  if (!draft.samples.length) return toast('Show the product to the camera first so it can learn what it looks like');
+  if (nextSide()) return toast(`Take the ${nextSide()} photo first`);
   if (!name) { $('#wName').focus(); return toast('Type the product name'); }
   if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the MRP'); }
-  if (conf < 60 && !confirm(`Confidence is only ${conf}%. Checkout may not recognise it well. Save anyway?`)) return;
-  draft.name = name; draft.price = price;
-  state.items.unshift(draft);
-  save(); renderInv();
+  draft.name = name; draft.price = price; draft.updated = Date.now();
+  state.items = state.items.filter((x) => x.id !== draft.id); state.items.unshift(draft);
+  save(); renderInv(); onItemChanged(draft);
   toast(`Saved "${name}" · MRP ${money(price)} ✓`);
-  lastSaved = name;
   resetDraft();
   $('#wName').value = ''; $('#wPrice').value = '';
 }
+// "Retake photos" on an item already in the inventory
+function teach(it) {
+  draft = { id: it.id, name: it.name, price: it.price, samples: [] };   // same id: Save replaces it
+  lookalike = null;
+  setMode('add'); $('#wName').value = it.name; $('#wPrice').value = it.price;
+  renderDraft(); window.scrollTo({ top: 0, behavior: 'smooth' });
+  toast(`Retaking photos of "${it.name}". Take front + back, then Save.`);
+}
+// sync hooks (cloud sync plugs in here)
+function onItemChanged(it) {}
+function onItemDeleted(id) {}
 
 // ---------------- the two flows ----------------
 function setMode(m) {
@@ -401,7 +398,7 @@ function setMode(m) {
   octx.clearRect(0, 0, overlay.width, overlay.height);
   lastSig = committedSig = null;
   hint('');
-  if (mode === 'add') { recent = []; sharpRef = 0; }
+  if (mode === 'add') renderDraft();
 }
 
 // ---------------- UI ----------------
@@ -416,25 +413,25 @@ function renderInv() {
       <div>
         <div class="fields"><input class="nm"><input class="pr" type="number" step="0.01" min="0"></div>
         <div class="acts">
-          <button class="teach">+ Photos</button>
+          <button class="teach">Retake photos</button>
           <button class="clear">Clear photos</button>
           <button class="danger del">Delete</button>
           <span></span>
         </div>
         <div class="strip"></div>
       </div>`;
-    const first = it.samples[0];
+    const first = it.samples.find((s) => s.t);
     if (first) li.querySelector('.thumb').style.backgroundImage = `url(${first.t})`;
     li.querySelector('.nm').value = it.name;
     li.querySelector('.pr').value = it.price;
     li.querySelector('.acts span').textContent = `MRP ${money(it.price)} · ${it.samples.length} photos`;
     const strip = li.querySelector('.strip');
-    it.samples.slice(-12).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
-    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; save(); committedSig = null; };
-    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; save(); committedSig = null; };
+    it.samples.filter((s) => s.t).slice(-6).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
+    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; it.updated = Date.now(); save(); onItemChanged(it); committedSig = null; };
+    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; it.updated = Date.now(); save(); onItemChanged(it); committedSig = null; };
     li.querySelector('.teach').onclick = () => teach(it);
     li.querySelector('.clear').onclick = () => { if (confirm(`Remove all photos of "${it.name}"?`)) { it.samples = []; save(); renderInv(); } };
-    li.querySelector('.del').onclick = () => { if (confirm(`Delete "${it.name}"?`)) { state.items = state.items.filter((x) => x !== it); save(); renderInv(); committedSig = null; } };
+    li.querySelector('.del').onclick = () => { if (confirm(`Delete "${it.name}"?`)) { state.items = state.items.filter((x) => x !== it); save(); renderInv(); onItemDeleted(it.id); committedSig = null; } };
     ul.append(li);
   }
 }
@@ -453,7 +450,10 @@ function bindUI() {
   $('#wSave').onclick = saveDraft;
   $('#wPrice').onkeydown = (e) => { if (e.key === 'Enter') saveDraft(); };
   $('#wName').onkeydown = (e) => { if (e.key === 'Enter') $('#wPrice').focus(); };
-  $('#wRetake').onclick = () => { lastSaved = null; resetDraft(); };
+  $('#wRetake').onclick = () => resetDraft();
+  $('#wShot').onclick = () => { const side = nextSide(); if (side) takeSide(side); };
+  $('#slot-front').onclick = () => takeSide('front');
+  $('#slot-back').onclick = () => takeSide('back');
   document.querySelectorAll('.tabs a').forEach((a) => { a.onclick = (e) => { e.preventDefault(); setMode(a.dataset.mode); }; });
   window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
   $('#exportBtn').onclick = async () => {

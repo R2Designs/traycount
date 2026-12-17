@@ -62,14 +62,12 @@
   <aside id="view-add" class="view" hidden>
     <div class="card wizard">
       <h2>Add a product</h2>
-      <ol class="howto">
-        <li>Hold the product inside the box and <b>slowly turn it</b> (front, back, sides). It takes photos by itself.</li>
-        <li>Wait until confidence is <b>90%+</b>.</li>
-        <li>Type the name and MRP, press <b>Save</b>, then show the next product.</li>
-      </ol>
-      <div id="capState" class="capstate">Hold the product inside the box.</div>
-      <div class="confrow"><div id="confBar" class="confbar"><span></span></div><b id="confPct"></b></div>
-      <div class="strip" id="wStrip"></div>
+      <div id="capState" class="capstate">Hold the FRONT of the product inside the box, then tap the button.</div>
+      <div class="slots">
+        <button id="slot-front" class="slot" title="Retake front"><span>Front</span></button>
+        <button id="slot-back" class="slot" title="Retake back"><span>Back</span></button>
+      </div>
+      <button id="wShot" class="primary big">📷 Take front photo</button>
       <div id="dupNote" class="dup" hidden></div>
       <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g" autocomplete="off"></label>
       <label class="field">MRP (₹) <input id="wPrice" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></label>

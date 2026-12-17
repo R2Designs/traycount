@@ -88,3 +88,8 @@ button.link{background:none;border:0;color:var(--acc);padding:8px 0;display:bloc
 .confbar.mid span{background:var(--warn)}
 .confbar.good span{background:var(--ok)}
 #confPct{min-width:42px;text-align:right;font-variant-numeric:tabular-nums}
+/* ---- front + back photos ---- */
+.slots{display:grid;grid-template-columns:110px 110px;gap:10px;margin:12px 0}
+.slot{height:110px;border:2px dashed var(--line);border-radius:10px;background:#0f1218 center/cover no-repeat;position:relative;padding:0}
+.slot span{position:absolute;left:8px;bottom:8px;background:rgba(0,0,0,.65);padding:2px 8px;border-radius:5px;font-size:12px}
+.slot.done{border-style:solid;border-color:var(--ok)}
