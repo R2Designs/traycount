@@ -64,10 +64,20 @@
       <h2>Add a product</h2>
       <div id="capState" class="capstate">Hold the FRONT of the product inside the box, then tap the button.</div>
       <div class="slots">
-        <button id="slot-front" class="slot" title="Retake front"><span>Front</span></button>
-        <button id="slot-back" class="slot" title="Retake back"><span>Back</span></button>
+        <div class="slotwrap">
+          <button id="slot-front" class="slot" title="Click to retake with the camera, or drop a photo here"><span>Front</span></button>
+          <button id="up-front" class="link small">⬆ Upload front</button>
+        </div>
+        <div class="slotwrap">
+          <button id="slot-back" class="slot" title="Click to retake with the camera, or drop a photo here"><span>Back</span></button>
+          <button id="up-back" class="link small">⬆ Upload back</button>
+        </div>
       </div>
-      <button id="wShot" class="primary big">📷 Take front photo</button>
+      <div class="shotrow">
+        <button id="wShot" class="primary big">📷 Take front photo</button>
+        <button id="wUpload" class="big">⬆ Upload photos</button>
+      </div>
+      <input type="file" id="wFile" accept="image/*" hidden>
       <div id="dupNote" class="dup" hidden></div>
       <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g" autocomplete="off"></label>
       <label class="field">MRP (₹) <input id="wPrice" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></label>

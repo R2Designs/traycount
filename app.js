@@ -167,16 +167,24 @@ async function embedRect(r) {
   return { e, box: r };
 }
 function classify(e, a) {
-  let best = null, bestS = -1;
+  // best score per product, then compare the winner with the runner-up
+  let best = null, bestS = -1, second = 0.40;          // 0.40 ≈ how similar two unrelated things look
   for (const it of state.items) {
+    let s1 = -1;
     for (const s of it.samples) {
       let d = 0; const se = s.e;
       for (let i = 0; i < e.length; i++) d += e[i] * se[i];
       if (s.a) d -= Math.min(0.12, 0.08 * Math.abs(Math.log(a / s.a))); // size: a phone is bigger than a remote
-      if (d > bestS) { bestS = d; best = it; }
+      if (d > s1) s1 = d;
     }
+    if (s1 > bestS) { if (best) second = Math.max(second, bestS); bestS = s1; best = it; }
+    else if (s1 > second) second = s1;
   }
-  return bestS >= state.settings.match ? { item: best, score: bestS } : { item: null, score: bestS, guess: best };
+  const m = state.settings.match;
+  // sure match, or a weaker match that is clearly ahead of every other product
+  // (uploaded photos often look less like the tray view than camera photos do)
+  const ok = bestS >= m || (bestS >= m - 0.15 && bestS - second >= 0.10);
+  return ok ? { item: best, score: bestS } : { item: null, score: bestS, guess: best };
 }
 
 // ---------------- main loop ----------------
@@ -314,16 +322,20 @@ async function capturePhoto(side) {
     await sleep(130);
   }
   if (best.q.contrast < 14) return null;                 // blank wall / nothing in the box
+  return photoToSamples(best.c, side);
+}
+// a 320×320 photo (camera or uploaded) -> stored fingerprints at 3 zoom levels + one thumbnail
+async function photoToSamples(c, side) {
   const out = [];
   for (const z of ZOOMS) {
     const s = 320 * z, o = (320 - s) / 2;
-    cctx.drawImage(best.c, o, o, s, s, 0, 0, CROP, CROP);
+    cctx.drawImage(c, o, o, s, s, 0, 0, CROP, CROP);
     const t = tf.tidy(() => { const e = model.infer(crop, true).squeeze(); return e.div(e.norm()); });
     const e = new Float32Array(await t.data()); t.dispose();
     out.push({ ...packEmb(e), a: null, e, side, t: null });
   }
   const tc = document.createElement('canvas'); tc.width = tc.height = 120;
-  tc.getContext('2d').drawImage(best.c, 0, 0, 120, 120);
+  tc.getContext('2d').drawImage(c, 0, 0, 120, 120);
   out[0].t = tc.toDataURL('image/jpeg', 0.75);        // one visible photo per side
   return out;
 }
@@ -343,6 +355,43 @@ async function takeSide(side) {
     lookalike = findLookalike(draft.samples, draft.id);
     renderDraft();
   } finally { paused = false; btn.disabled = false; }
+}
+// ---- uploaded photos (Add stock only) ----
+// Fit the whole picture into a square (nothing cut off), padding with the picture's own edge colour.
+async function fileToSquare(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file); }
+  catch (e) { throw new Error(`Couldn't open "${file.name}". Use a JPG or PNG (iPhone HEIC photos: export as JPG first).`); }
+  const c = document.createElement('canvas'); c.width = c.height = 320;
+  const x = c.getContext('2d');
+  const probe = document.createElement('canvas'); probe.width = probe.height = 8;
+  const px = probe.getContext('2d'); px.drawImage(bmp, 0, 0, 8, 8);
+  const d = px.getImageData(0, 0, 8, 8).data; let r = 0, g = 0, b = 0, n = 0;
+  for (let i = 0; i < 64; i++) { const xx = i % 8, yy = (i / 8) | 0; if (xx && yy && xx < 7 && yy < 7) continue; r += d[i * 4]; g += d[i * 4 + 1]; b += d[i * 4 + 2]; n++; }
+  x.fillStyle = `rgb(${r / n | 0},${g / n | 0},${b / n | 0})`; x.fillRect(0, 0, 320, 320);
+  const k = 320 / Math.max(bmp.width, bmp.height), w = bmp.width * k, h = bmp.height * k;
+  x.drawImage(bmp, (320 - w) / 2, (320 - h) / 2, w, h);
+  bmp.close && bmp.close();
+  return c;
+}
+async function uploadPhotos(files, side) {
+  if (!model) return toast('Model still loading…');
+  files = [...files].filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|heic)$/i.test(f.name));
+  if (!files.length) return toast('That is not an image file');
+  // one file + a chosen side -> that side; otherwise fill the empty sides in order (front, then back)
+  const sides = side ? [side] : ['front', 'back'].filter((s) => !draft.samples.some((x) => x.side === s));
+  if (!sides.length) sides.push('front', 'back');
+  await pauseLoop();
+  try {
+    for (let i = 0; i < Math.min(files.length, sides.length); i++) {
+      const shots = await photoToSamples(await fileToSquare(files[i]), sides[i]);
+      draft.samples = draft.samples.filter((s) => s.side !== sides[i]).concat(shots);
+    }
+    if (files.length > sides.length) toast('Only front and back are needed, so extra photos were skipped');
+    lookalike = findLookalike(draft.samples, draft.id);
+    renderDraft();
+  } catch (e) { toast(e.message); }
+  finally { paused = false; }
 }
 function renderDraft() {
   for (const side of ['front', 'back']) {
@@ -451,6 +500,19 @@ function bindUI() {
   $('#wShot').onclick = () => { const side = nextSide(); if (side) takeSide(side); };
   $('#slot-front').onclick = () => takeSide('front');
   $('#slot-back').onclick = () => takeSide('back');
+  // uploads: main button fills the empty side(s); the small buttons under each slot replace that side
+  let upSide = null;
+  const pick = (side) => { upSide = side; const f = $('#wFile'); f.multiple = !side; f.value = ''; f.click(); };
+  $('#wUpload').onclick = () => pick(null);
+  $('#up-front').onclick = () => pick('front');
+  $('#up-back').onclick = () => pick('back');
+  $('#wFile').onchange = (e) => { if (e.target.files.length) uploadPhotos(e.target.files, upSide); };
+  for (const side of ['front', 'back']) {   // drag a photo from Finder onto a slot
+    const el = $('#slot-' + side);
+    el.ondragover = (e) => { e.preventDefault(); el.classList.add('drop'); };
+    el.ondragleave = () => el.classList.remove('drop');
+    el.ondrop = (e) => { e.preventDefault(); el.classList.remove('drop'); uploadPhotos(e.dataTransfer.files, side); };
+  }
   document.querySelectorAll('.tabs a').forEach((a) => { a.onclick = (e) => { e.preventDefault(); setMode(a.dataset.mode); }; });
   window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
   $('#exportBtn').onclick = async () => {
