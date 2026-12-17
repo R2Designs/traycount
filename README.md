@@ -5,13 +5,12 @@ Phone: open the "Phone display" URL it prints (same Wi-Fi). It only shows the bi
 
 | File | What it does |
 |---|---|
-| index.html / app.js / style.css | Two screens: **Checkout** (`#checkout`: tray → bill) and **Add stock** (`#add`: scan MRP → name & price → teach look → save) |
-| mrp.js | Pulls MRP / name / net qty out of OCR text from Indian labels |
+| index.html / app.js / style.css | Two screens: **Checkout** (`#checkout`: tray → bill) and **Add stock** (`#add`: put product on tray → it learns the look while you type name & MRP → save) |
 | display.html | Bill screen for the phone |
 | server.py | Serves the files and passes the current bill to the phone (stdlib only) |
 
 How it works: empty-tray photo → spots what changed → crops each item → MobileNet v2 (≈2 MB, in-browser)
-fingerprint → nearest match to the photos you taught → price. MRP scan uses Tesseract.js (in-browser OCR).
+fingerprint → nearest match to the photos you saved → MRP.
 Inventory is saved in the browser (localStorage). Use Export/Import to back it up or move it.
 
 ## Online version (GitHub Pages)

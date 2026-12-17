@@ -53,7 +53,7 @@
       <ol>
         <li>Once, with the tray <b>empty</b>, press <b>Calibrate empty tray</b>.</li>
         <li>Put the customer's items on the tray with a small gap between them.</li>
-        <li>The total updates by itself. Orange boxes are items it doesn't know yet. Add them in <a href="#add">Add stock</a>.</li>
+        <li>The total updates by itself. Each product shows its MRP. Orange boxes are products it doesn't know yet, so add them in <a href="#add">Add stock</a>.</li>
       </ol>
     </div>
   </aside>
@@ -62,44 +62,20 @@
   <aside id="view-add" class="view" hidden>
     <div class="card wizard">
       <h2>Add a product</h2>
-      <ol class="steps">
-        <li data-step="1">Scan MRP</li>
-        <li data-step="2">Name &amp; price</li>
-        <li data-step="3">Teach its look</li>
+      <ol class="howto">
+        <li>Put <b>one</b> product on the tray. It takes photos by itself, so turn the product a little.</li>
+        <li>While it does that, type the name and MRP.</li>
+        <li>Press <b>Save</b> (or Enter), take it off, and put the next one.</li>
       </ol>
-
-      <div class="step" data-step="1">
-        <p>Hold the <b>back label</b> (where MRP is printed) close to the camera, flat and well lit.</p>
-        <button id="scanBtn" class="primary big">📷 Scan MRP label</button>
-        <button id="skipScan" class="link">No label? Type the price yourself →</button>
-      </div>
-
-      <div class="step" data-step="2" hidden>
-        <div id="scanResult" hidden>
-          <img id="scanImg" alt="">
-          <div id="scanInfo"></div>
-          <details><summary>Text it read</summary><pre id="scanText"></pre></details>
-        </div>
-        <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g"></label>
-        <label class="field">Price (MRP) <input id="wPrice" type="number" step="0.01" min="0" placeholder="0.00"></label>
-        <div class="row">
-          <button id="back1">← Scan again</button>
-          <button id="toStep3" class="primary">Next →</button>
-        </div>
-      </div>
-
-      <div class="step" data-step="3" hidden>
-        <p>Put <b id="wNameShow"></b> <b>alone</b> on the tray, front side up, so checkout can recognise it.</p>
-        <div class="row">
-          <button id="wTeach" class="primary">Take 5 photos</button>
-          <span id="wCount" class="muted">0 photos</span>
-        </div>
-        <div class="strip" id="wStrip"></div>
-        <p class="muted">Take photos 2–3 times with the item in different positions. You can also save now and teach it later from the list below.</p>
-        <div class="row">
-          <button id="back2">← Back</button>
-          <button id="wSave" class="primary">✓ Save &amp; add next</button>
-        </div>
+      <div id="capState" class="capstate">Put one product on the tray.</div>
+      <div class="strip" id="wStrip"></div>
+      <div id="dupNote" class="dup" hidden></div>
+      <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g" autocomplete="off"></label>
+      <label class="field">MRP (₹) <input id="wPrice" type="number" step="0.01" min="0" placeholder="0.00"></label>
+      <div class="row">
+        <button id="wSave" class="primary">✓ Save product</button>
+        <button id="wMore" title="Take 5 more photos">+5 photos</button>
+        <button id="wRetake">Retake photos</button>
       </div>
     </div>
 
@@ -119,8 +95,6 @@
 <!-- TensorFlow.js + MobileNet v2 (small). Downloaded once, then cached by the browser. -->
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
-<!-- OCR (Tesseract.js) is loaded only when you first press "Scan MRP label" -->
-<script src="mrp.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

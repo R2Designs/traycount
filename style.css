@@ -74,3 +74,10 @@ button.link{background:none;border:0;color:var(--acc);padding:8px 0;display:bloc
 #scanInfo.good{color:var(--ok)}
 #invList .acts button{padding:5px 9px;font-size:12px}
 @media(max-width:600px){header{flex-wrap:wrap}#status{flex-basis:100%}}
+/* ---- add stock: auto-capture ---- */
+.howto{margin:0 0 12px;padding-left:18px;color:var(--muted)}
+.howto li{margin-bottom:4px}
+.capstate{padding:10px 12px;border-radius:8px;background:#0f1218;border:1px solid var(--line);font-weight:600}
+.capstate.good{border-color:var(--ok);color:var(--ok)}
+.capstate.warn{border-color:var(--warn);color:var(--warn)}
+.dup{margin-top:8px;font-size:13px;color:var(--warn)}

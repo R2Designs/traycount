@@ -30,7 +30,7 @@ const state = {
 let model = null, stream = null, busy = false, paused = false;
 let lastSig = null, committedSig = null, serverless = false;
 let mode = 'checkout';                         // 'checkout' | 'add'  — two separate flows
-let draft = null, wStep = 1;                   // product being added in the Add stock flow
+let draft = null;                   // product being added in the Add stock flow
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const money = (v) => state.settings.currency + (Math.round(v * 100) / 100).toLocaleString('en-IN');
@@ -205,7 +205,7 @@ function drawResults(rs) {
     const c = r.item ? '#22c55e' : '#f59e0b';
     octx.strokeStyle = c; octx.lineWidth = lw;
     octx.strokeRect(r.box.x, r.box.y, r.box.w, r.box.h);
-    const label = r.item ? `${r.item.name} ${money(r.item.price)}` : `Unknown${r.guess ? ` (${r.guess.name}?)` : ''}`;
+    const label = r.item ? `${r.item.name} · MRP ${money(r.item.price)}` : `Unknown${r.guess ? ` (${r.guess.name}?)` : ''}`;
     const tw = octx.measureText(label).width + 12, ty = Math.max(0, r.box.y - fs - 8);
     octx.fillStyle = c; octx.fillRect(r.box.x, ty, tw, fs + 8);
     octx.fillStyle = '#000'; octx.fillText(label, r.box.x + 6, ty + fs);
@@ -229,13 +229,13 @@ function commit(rs) {
 function renderBill(b) {
   $('#total').textContent = money(b.total);
   const ul = $('#billList'); ul.innerHTML = '';
-  for (const l of b.items) { const li = document.createElement('li'); li.innerHTML = `<span></span><span>${money(l.price * l.qty)}</span>`; li.firstChild.textContent = `${l.name}${l.qty > 1 ? ' × ' + l.qty : ''}`; ul.append(li); }
+  for (const l of b.items) { const li = document.createElement('li'); li.innerHTML = `<span></span><span>${money(l.price * l.qty)}</span>`; li.firstChild.textContent = `${l.name} · MRP ${money(l.price)}${l.qty > 1 ? ' × ' + l.qty : ''}`; ul.append(li); }
   if (b.unknown) { const li = document.createElement('li'); li.className = 'unk'; li.innerHTML = `<span>⚠ ${b.unknown} item(s) not recognised</span><span>—</span>`; ul.append(li); }
 }
 async function tick() {
-  if (mode === 'checkout' && !busy && !paused && model && video.readyState >= 2) {
+  if (!busy && !paused && model && video.readyState >= 2) {
     busy = true;
-    try { await detect(); } catch (e) { console.error(e); }
+    try { await (mode === 'checkout' ? detect() : addTick()); } catch (e) { console.error(e); }
     busy = false;
   }
   setTimeout(tick, 300);
@@ -243,85 +243,99 @@ async function tick() {
 async function pauseLoop() { paused = true; while (busy) await sleep(20); }
 
 // ---------------- teaching ----------------
+function makeSample(e, b) {
+  const tc = document.createElement('canvas'); tc.width = tc.height = 56;
+  tc.getContext('2d').drawImage(crop, 0, 0, 56, 56);   // crop canvas holds the last embedded item
+  return { ...packEmb(e), a: b.area / N, t: tc.toDataURL('image/jpeg', 0.7), e };
+}
+// manual "add more photos" for an item already in the inventory list
 async function teach(it, shots = 5) {
   if (!model) return toast('Model still loading…');
   if (!state.bg) return toast('Calibrate the empty tray first');
   await pauseLoop();
   try {
     for (let k = 0; k < shots; k++) {
-      hint(`Teaching "${it.name}": photo ${k + 1}/${shots}. Turn or move it a little between photos.`);
+      hint(`Adding photos of "${it.name}": ${k + 1}/${shots}. Turn or move it a little.`);
       await sleep(800);
       snap();
       octx.clearRect(0, 0, overlay.width, overlay.height);
       const { blobs } = segment(grab());
       if (!blobs.length) { toast('No item found on the tray'); continue; }
       if (blobs.length > 1) toast('More than one thing on the tray, so only the biggest was used');
-      const b = blobs[0];
-      const { e, box } = await embedBlob(b);
+      const { e, box } = await embedBlob(blobs[0]);
       octx.strokeStyle = '#2f7cf6'; octx.lineWidth = 4; octx.strokeRect(box.x, box.y, box.w, box.h);
-      const tc = document.createElement('canvas'); tc.width = tc.height = 56;
-      tc.getContext('2d').drawImage(crop, 0, 0, 56, 56);
-      it.samples.push({ ...packEmb(e), a: b.area / N, t: tc.toDataURL('image/jpeg', 0.7), e });
+      it.samples.push(makeSample(e, blobs[0]));
     }
     save(); renderInv(); toast(`"${it.name}" now has ${it.samples.length} photos`);
   } finally { hint(''); lastSig = committedSig = null; paused = false; }
 }
 
-// ---------------- MRP label scanning (OCR) ----------------
-let ocrWorker = null;
-function loadScript(src) { return new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => bad(new Error('Could not load ' + src)); document.head.append(s); }); }
-async function getOcr() {
-  if (ocrWorker) return ocrWorker;
-  if (!window.Tesseract) await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
-  ocrWorker = await Tesseract.createWorker('eng');
-  return ocrWorker;
+// ---------------- Add stock flow: put it on the tray, it learns the look while you type name + MRP ----------------
+const CAP_PHOTOS = 8, CAP_GAP_MS = 600;
+const newDraft = () => ({ id: uid(), name: '', price: 0, samples: [] });
+let capTarget = CAP_PHOTOS, lastCap = 0, needEmpty = false;
+draft = newDraft();
+
+function setCap(text, cls = '') { const el = $('#capState'); el.textContent = text; el.className = 'capstate ' + cls; }
+function drawBox(box, color, label) {
+  const lw = Math.max(2, overlay.width / 400), fs = Math.max(14, overlay.width / 55);
+  octx.strokeStyle = color; octx.lineWidth = lw; octx.strokeRect(box.x, box.y, box.w, box.h);
+  if (!label) return;
+  octx.font = `600 ${fs}px -apple-system, sans-serif`;
+  const tw = octx.measureText(label).width + 12, ty = Math.max(0, box.y - fs - 8);
+  octx.fillStyle = color; octx.fillRect(box.x, ty, tw, fs + 8);
+  octx.fillStyle = '#000'; octx.fillText(label, box.x + 6, ty + fs);
 }
-function labelImage() {
-  // grayscale, contrast-stretched and enlarged ×2: Tesseract reads small print much better this way
-  const vw = frameCv.width, vh = frameCv.height, S = 2;
-  const c = document.createElement('canvas'); c.width = vw * S; c.height = vh * S;
-  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(frameCv, 0, 0, c.width, c.height);
-  const img = x.getImageData(0, 0, c.width, c.height), d = img.data;
-  let lo = 255, hi = 0;
-  for (let i = 0; i < d.length; i += 4 * 7) { const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; if (g < lo) lo = g; if (g > hi) hi = g; }
-  const span = Math.max(30, hi - lo);
-  for (let i = 0; i < d.length; i += 4) { let g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; g = Math.max(0, Math.min(255, (g - lo) * 255 / span)); d[i] = d[i + 1] = d[i + 2] = g; }
-  x.putImageData(img, 0, 0);
-  return c;
+async function addTick() {
+  snap();
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  if (!state.bg) return setCap('First take everything off the tray and press "Calibrate empty tray".', 'warn');
+  const { mask, blobs } = segment(grab());
+  if (state.settings.showMask) drawMask(mask);
+  const n = draft.samples.length;
+  if (!blobs.length) {
+    needEmpty = false; $('#dupNote').hidden = true;
+    return setCap(n ? `✓ Learned its look (${n} photos). Type the name and MRP, then Save.` : 'Put one product on the tray.', n ? 'good' : '');
+  }
+  if (needEmpty) return setCap('Saved ✓ Take that product off the tray, then put the next one.', 'good');
+  if (blobs.length > 1) {
+    blobs.forEach((b) => drawBox(blobBox(b), '#f59e0b'));
+    return setCap('Only one product on the tray at a time, please.', 'warn');
+  }
+  const b = blobs[0];
+  const { e, box } = await embedBlob(b);
+  // already in the inventory? (warn so the same product isn't added twice)
+  const m = state.items.length ? classify(e, b.area / N) : { item: null };
+  const dup = $('#dupNote');
+  if (m.item && !$('#wName').value.trim()) { dup.hidden = false; dup.textContent = `Looks like "${m.item.name}" (MRP ${money(m.item.price)}), which is already saved.`; }
+  else dup.hidden = true;
+  if (n < capTarget && performance.now() - lastCap > CAP_GAP_MS) {
+    draft.samples.push(makeSample(e, b)); lastCap = performance.now(); renderDraft();
+  }
+  const k = draft.samples.length;
+  drawBox(box, '#2f7cf6', k < capTarget ? `Photo ${k}/${capTarget}` : 'Learned ✓');
+  setCap(k < capTarget ? `Taking photos ${k}/${capTarget}… turn the product a little` : `✓ Learned its look (${k} photos). Type the name and MRP, then Save.`, k < capTarget ? '' : 'good');
 }
-async function scanLabel() {
-  const btn = $('#scanBtn');
-  if (!video.videoWidth) return;
-  btn.disabled = true;
-  await pauseLoop();
-  try {
-    snap();
-    const preview = frameCv.toDataURL('image/jpeg', 0.6);
-    hint('Reading label… (the first time it downloads the text reader, about 5 MB)');
-    const worker = await getOcr();
-    const { data } = await worker.recognize(labelImage());
-    const r = parseLabel(data.text);
-    $('#scanResult').hidden = false;
-    $('#scanImg').src = preview;
-    $('#scanText').textContent = data.text.trim() || '(nothing readable)';
-    const info = $('#scanInfo');
-    if (r.mrp != null) {
-      $('#wPrice').value = r.mrp;
-      let t = `✓ Found MRP ${money(r.mrp)}`;
-      if (r.candidates[0] && r.candidates[0].maybeRupeeAsTwo) t += `. ₹ may have been read as "2", so it might really be ${money(r.candidates[0].alt)}. Please check`;
-      else if (r.confidence !== 'high') t += '. Please check it';
-      info.textContent = t + '.';
-      info.className = r.confidence === 'high' ? 'good' : 'warn';
-    } else {
-      $('#wPrice').value = '';
-      info.textContent = 'Couldn\'t find an MRP. Type it below, or go back and scan again with the label closer, flat and well lit.';
-      info.className = 'warn';
-    }
-    $('#wName').value = r.name || '';
-    gotoStep(2);
-  } catch (e) {
-    console.error(e); toast('OCR failed: ' + e.message);
-  } finally { hint(''); paused = false; btn.disabled = false; }
+function blobBox(b) {
+  const sx = frameCv.width / SW, sy = frameCv.height / SH;
+  return { x: b.x0 * sx, y: b.y0 * sy, w: (b.x1 - b.x0 + 1) * sx, h: (b.y1 - b.y0 + 1) * sy };
+}
+function renderDraft() {
+  const strip = $('#wStrip'); strip.innerHTML = '';
+  draft.samples.slice(-15).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
+}
+function saveDraft() {
+  const name = $('#wName').value.trim(), price = +$('#wPrice').value;
+  if (!draft.samples.length) return toast('Put the product on the tray first so it can learn what it looks like');
+  if (!name) { $('#wName').focus(); return toast('Type the product name'); }
+  if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the MRP'); }
+  draft.name = name; draft.price = price;
+  state.items.unshift(draft);
+  save(); renderInv();
+  toast(`Saved "${name}" · MRP ${money(price)} ✓`);
+  draft = newDraft(); capTarget = CAP_PHOTOS; needEmpty = true;
+  $('#wName').value = ''; $('#wPrice').value = ''; $('#dupNote').hidden = true;
+  renderDraft(); $('#wName').focus();
 }
 
 // ---------------- the two flows ----------------
@@ -334,25 +348,7 @@ function setMode(m) {
   octx.clearRect(0, 0, overlay.width, overlay.height);
   lastSig = committedSig = null;
   hint('');
-  if (mode === 'add') gotoStep(wStep);
-}
-function gotoStep(n) {
-  wStep = n;
-  document.querySelectorAll('.step').forEach((s) => { s.hidden = +s.dataset.step !== n; });
-  document.querySelectorAll('.steps li').forEach((li) => {
-    const s = +li.dataset.step; li.classList.toggle('on', s === n); li.classList.toggle('done', s < n);
-  });
-  if (n === 1) { draft = null; $('#scanResult').hidden = true; }
-  if (n === 2) setTimeout(() => ($('#wName').value ? $('#wPrice') : $('#wName')).focus(), 0);
-  if (n === 3) renderDraft();
-}
-function renderDraft() {
-  if (!draft) return;
-  $('#wNameShow').textContent = draft.name;
-  $('#wCount').textContent = draft.samples.length ? `${draft.samples.length} photos ✓` : 'no photos yet';
-  const strip = $('#wStrip'); strip.innerHTML = '';
-  draft.samples.slice(-15).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
-  $('#wTeach').textContent = draft.samples.length ? 'Take 5 more photos' : 'Take 5 photos';
+  if (mode === 'add') { needEmpty = false; setTimeout(() => $('#wName').focus(), 0); }
 }
 
 // ---------------- UI ----------------
@@ -367,7 +363,7 @@ function renderInv() {
       <div>
         <div class="fields"><input class="nm"><input class="pr" type="number" step="0.01" min="0"></div>
         <div class="acts">
-          <button class="primary teach">Teach (5 photos)</button>
+          <button class="teach">+ Photos</button>
           <button class="clear">Clear photos</button>
           <button class="danger del">Delete</button>
           <span></span>
@@ -378,7 +374,7 @@ function renderInv() {
     if (first) li.querySelector('.thumb').style.backgroundImage = `url(${first.t})`;
     li.querySelector('.nm').value = it.name;
     li.querySelector('.pr').value = it.price;
-    li.querySelector('.acts span').textContent = it.samples.length ? `${it.samples.length} photos` : 'not taught yet';
+    li.querySelector('.acts span').textContent = `MRP ${money(it.price)} · ${it.samples.length} photos`;
     const strip = li.querySelector('.strip');
     it.samples.slice(-12).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
     li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; save(); committedSig = null; };
@@ -401,30 +397,11 @@ function bindUI() {
   $('#calib').onclick = async () => { await pauseLoop(); try { await calibrate(); } finally { paused = false; } };
   $('#camSel').onchange = async (e) => { await pauseLoop(); try { await startCam(e.target.value); toast('Camera changed. Calibrate the tray again.'); } finally { paused = false; } };
   // --- Add stock flow ---
-  $('#scanBtn').onclick = scanLabel;
-  $('#skipScan').onclick = () => { $('#scanResult').hidden = true; $('#wName').value = ''; $('#wPrice').value = ''; gotoStep(2); };
-  $('#back1').onclick = () => gotoStep(1);
-  $('#back2').onclick = () => gotoStep(2);
-  $('#toStep3').onclick = () => {
-    const name = $('#wName').value.trim(), price = +$('#wPrice').value;
-    if (!name) { $('#wName').focus(); return toast('Type the product name'); }
-    if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the price'); }
-    if (!draft) draft = { id: uid(), name, price, samples: [] };
-    draft.name = name; draft.price = price;
-    gotoStep(3);
-  };
-  $('#wTeach').onclick = async () => {
-    const b = $('#wTeach'); b.disabled = true;
-    try { await teach(draft); } finally { b.disabled = false; renderDraft(); }
-  };
-  $('#wSave').onclick = () => {
-    if (!draft) return;
-    state.items.unshift(draft);
-    const n = draft;
-    draft = null; save(); renderInv();
-    toast(n.samples.length ? `Saved "${n.name}" ✓ Scan the next product.` : `Saved "${n.name}". Teach it later so checkout can recognise it.`);
-    gotoStep(1);
-  };
+  $('#wSave').onclick = saveDraft;
+  $('#wPrice').onkeydown = (e) => { if (e.key === 'Enter') saveDraft(); };
+  $('#wName').onkeydown = (e) => { if (e.key === 'Enter') $('#wPrice').focus(); };
+  $('#wRetake').onclick = () => { draft.samples = []; capTarget = CAP_PHOTOS; needEmpty = false; renderDraft(); };
+  $('#wMore').onclick = () => { capTarget = draft.samples.length + 5; needEmpty = false; };
   document.querySelectorAll('.tabs a').forEach((a) => { a.onclick = (e) => { e.preventDefault(); setMode(a.dataset.mode); }; });
   window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
   $('#exportBtn').onclick = () => {
