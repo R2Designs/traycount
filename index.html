@@ -25,7 +25,17 @@
     </div>
     <div class="controls">
       <select id="camSel" title="Camera"></select>
+      <button id="camRefresh" title="Look for cameras again (e.g. after connecting your iPhone)">↻</button>
       <button id="calib">Calibrate empty tray</button>
+      <details id="iphoneHelp" class="iphone" hidden>
+        <summary>Use your iPhone camera</summary>
+        <ol>
+          <li>iPhone and Mac signed in to the <b>same Apple ID</b>, with Wi-Fi and Bluetooth on (iOS 16+ / macOS Ventura+).</li>
+          <li>On the iPhone: Settings → General → AirPlay &amp; Continuity → turn on <b>Continuity Camera</b>.</li>
+          <li>Put the iPhone near the Mac, <b>locked, still and in landscape</b> (on a stand or propped up), back camera facing the tray.</li>
+          <li>Press <b>↻</b> and pick the iPhone in the camera list. It's remembered next time.</li>
+        </ol>
+      </details>
       <details class="settings">
         <summary>Tray settings</summary>
         <label>Background sensitivity

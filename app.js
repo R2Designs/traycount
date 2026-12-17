@@ -29,6 +29,7 @@ const state = {
 };
 let model = null, stream = null, busy = false, paused = false;
 let lastSig = null, committedSig = null, serverless = false;
+let camId = '';
 let mode = 'checkout';                         // 'checkout' | 'add'  — two separate flows
 let draft = null;                   // product being added in the Add stock flow
 
@@ -47,7 +48,7 @@ function bytesFromB64(b) { const s = atob(b); const u = new Uint8Array(s.length)
 function packEmb(f) { let m = 0; for (const v of f) if (v > m) m = v; m = m || 1; const q = new Uint8Array(f.length); for (let i = 0; i < f.length; i++) q[i] = Math.round(Math.max(0, f[i]) / m * 255); return { q: b64FromBytes(q), m }; }
 function unpackEmb(s) { const q = bytesFromB64(s.q); const e = new Float32Array(q.length); let n = 0; for (let i = 0; i < q.length; i++) { e[i] = q[i] / 255 * s.m; n += e[i] * e[i]; } n = Math.sqrt(n) || 1; for (let i = 0; i < e.length; i++) e[i] /= n; return e; }
 const hydrate = (it) => ({ id: it.id || uid(), name: it.name, price: +it.price || 0, samples: (it.samples || []).map((s) => ({ ...s, e: unpackEmb(s) })) });
-const serializeItems = () => state.items.map((it) => ({ id: it.id, name: it.name, price: it.price, samples: it.samples.map(({ q, m, a, t }) => ({ q, m, a, t })) }));
+const serializeItems = () => state.items.map((it) => ({ id: it.id, name: it.name, price: it.price, samples: it.samples.map(({ q, m, a, t, side }) => ({ q, m, a, t, side })) }));
 
 function save() {
   const out = { settings: state.settings, items: serializeItems(), bg: state.bg ? { w: SW, h: SH, d: b64FromBytes(state.bg) } : null };
@@ -66,24 +67,26 @@ function load() {
 async function startCam(deviceId) {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   const v = { width: { ideal: 1280 }, height: { ideal: 720 } };
-  if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: 'environment' };   // phone: back camera
+  if (deviceId) v.deviceId = { exact: deviceId };
   stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: v });
+  camId = stream.getVideoTracks()[0].getSettings().deviceId || '';
   video.srcObject = stream;
   await video.play();
   const vw = video.videoWidth, vh = video.videoHeight;
   overlay.width = frameCv.width = vw; overlay.height = frameCv.height = vh;
   SH = Math.round(SW * vh / vw); N = SW * SH;
   small.width = maskCv.width = SW; small.height = maskCv.height = SH;
-  const sb = state._savedBg;
+  // each camera has its own empty-tray photo (MacBook camera and iPhone see the tray differently)
+  const sb = (state.settings.bgs || {})[camId] || (state._savedBg && !state._savedBg.cam ? state._savedBg : null);
   state.bg = sb && sb.w === SW && sb.h === SH ? bytesFromB64(sb.d) : null;
 }
 async function listCams() {
   const sel = $('#camSel');
   const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
   sel.innerHTML = '';
-  devs.forEach((d, i) => sel.add(new Option(d.label || `Camera ${i + 1}`, d.deviceId)));
-  const cur = stream && stream.getVideoTracks()[0].getSettings().deviceId;
-  if (cur) sel.value = cur;
+  devs.forEach((d, i) => sel.add(new Option((/iphone/i.test(d.label) ? '📱 ' : '') + (d.label || `Camera ${i + 1}`), d.deviceId)));
+  if (camId) sel.value = camId;
+  $('#iphoneHelp').hidden = devs.some((d) => /iphone/i.test(d.label));
 }
 
 // ---------------- vision ----------------
@@ -100,7 +103,7 @@ async function calibrate() {
   const acc = new Float32Array(N * 3), K = 10;
   for (let k = 0; k < K; k++) { snap(); const f = grab(); for (let i = 0; i < f.length; i++) acc[i] += f[i]; await sleep(60); }
   state.bg = Uint8Array.from(acc, (v) => Math.round(v / K));
-  state._savedBg = { w: SW, h: SH, d: b64FromBytes(state.bg) };
+  state.settings.bgs = { ...(state.settings.bgs || {}), [camId]: { w: SW, h: SH, d: b64FromBytes(state.bg), cam: camId } };
   save(); hint(''); toast('Empty tray saved ✓');
 }
 function morph(m, dilate) {
@@ -145,11 +148,13 @@ function segment(f) {
     }
     if (area < minPx) continue;
     const edge = x0 === 0 || y0 === 0 || x1 === SW - 1 || y1 === SH - 1;
-    if (edge && state.settings.ignoreEdge) continue;
-    blobs.push({ x0, y0, x1, y1, area });
+    // a small thing coming in from the edge is a hand; a big one is products merged with the edge of the tray
+    if (edge && state.settings.ignoreEdge && area < N * 0.08) continue;
+    blobs.push({ x0, y0, x1, y1, area, edge, id });
   }
   blobs.sort((a, b) => b.area - a.area);
-  return { mask: m, blobs };
+  let changed = 0; for (let i = 0; i < N; i++) changed += m[i];
+  return { mask: m, blobs, changed: changed / N, lab };
 }
 async function embedBlob(b) {
   const vw = frameCv.width, vh = frameCv.height, sx = vw / SW, sy = vh / SH;
@@ -166,24 +171,27 @@ async function embedRect(r) {
   const e = new Float32Array(await t.data()); t.dispose();
   return { e, box: r };
 }
-function classify(e, a) {
-  // best score per product, then compare the winner with the runner-up
-  let best = null, bestS = -1, second = 0.40;          // 0.40 ≈ how similar two unrelated things look
+function classify(e, a, strict = false) {
+  // best score per product, then compare the winner with the best *different* product
+  const key = (it) => it.name.trim().toLowerCase();
+  let best = null, bestS = -1;
+  const per = [];
   for (const it of state.items) {
     let s1 = -1;
     for (const s of it.samples) {
       let d = 0; const se = s.e;
       for (let i = 0; i < e.length; i++) d += e[i] * se[i];
-      if (s.a) d -= Math.min(0.12, 0.08 * Math.abs(Math.log(a / s.a))); // size: a phone is bigger than a remote
+      if (s.a && a) d -= Math.min(0.12, 0.08 * Math.abs(Math.log(a / s.a))); // size: a phone is bigger than a remote
       if (d > s1) s1 = d;
     }
-    if (s1 > bestS) { if (best) second = Math.max(second, bestS); bestS = s1; best = it; }
-    else if (s1 > second) second = s1;
+    per.push([it, s1]);
+    if (s1 > bestS) { bestS = s1; best = it; }
   }
+  let second = 0.40;                                    // ≈ how similar two unrelated things look
+  for (const [it, s1] of per) if (best && key(it) !== key(best) && s1 > second) second = s1;
   const m = state.settings.match;
-  // sure match, or a weaker match that is clearly ahead of every other product
-  // (uploaded photos often look less like the tray view than camera photos do)
-  const ok = bestS >= m || (bestS >= m - 0.15 && bestS - second >= 0.10);
+  // sure match, or (not when scanning) a weaker match clearly ahead of every other product
+  const ok = bestS >= m || (!strict && bestS >= m - 0.15 && bestS - second >= 0.10);
   return ok ? { item: best, score: bestS } : { item: null, score: bestS, guess: best };
 }
 
@@ -192,16 +200,141 @@ async function detect() {
   snap();
   octx.clearRect(0, 0, overlay.width, overlay.height);
   if (!state.bg) { hint('Take everything off the tray and press "Calibrate empty tray".'); commit([]); return; }
-  const { mask, blobs } = segment(grab());
+  const { mask, blobs, changed, lab } = segment(grab());
   if (state.settings.showMask) drawMask(mask);
+  // most of the picture changed: the camera, tray, cloth or light moved. Don't guess.
+  if (changed > 0.55) {
+    hint('⚠ The view no longer matches the empty-tray photo (camera, tray, cloth or light moved). Take everything off the tray and press "Calibrate empty tray".');
+    commit([], true); return;
+  }
   const results = [];
-  for (const b of blobs.slice(0, 12)) {
-    const { e, box } = await embedBlob(b);
-    results.push({ ...classify(e, b.area / N), box });
+  for (const b of blobs.slice(0, 10)) {
+    // products touching each other form one region: split it where it narrows between them
+    for (const part of splitBlob(lab, b)) {
+      const { e, box } = await embedBlob(part);
+      const r = { ...classify(e, part.area / N), box };
+      if (part.area / N > 0.06) {                            // big region: maybe several products touching
+        const hits = await scanRegion(box, mask);
+        if (hits.length >= 2 || (!r.item && hits.length)) { results.push(...hits); continue; }
+      }
+      if (r.item || !part.edge) results.push(r);
+    }
   }
   if (!paused) hint(!state.items.length ? 'No products yet. Add them in the "Add stock" tab.' : blobs.length ? '' : 'Tray is empty.');
   drawResults(results);
   commit(results);
+}
+// Split one region into separate products: shrink it step by step until it falls apart into
+// several solid pieces, then grow those pieces back to fill the original region.
+function splitBlob(lab, b) {
+  const W = b.x1 - b.x0 + 1, H = b.y1 - b.y0 + 1;
+  let m = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) m[y * W + x] = lab[(y + b.y0) * SW + x + b.x0] === b.id ? 1 : 0;
+  const orig = m, minPart = Math.max(20, N * 0.004);
+  const comps = (mm) => {
+    const L = new Int32Array(W * H), out = []; let id = 0;
+    for (let i = 0; i < W * H; i++) {
+      if (!mm[i] || L[i]) continue;
+      id++; const st = [i]; L[i] = id; let area = 0;
+      while (st.length) {
+        const p = st.pop(), x = p % W, y = (p / W) | 0; area++;
+        for (const q of [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, y > 0 ? p - W : -1, y < H - 1 ? p + W : -1])
+          if (q >= 0 && mm[q] && !L[q]) { L[q] = id; st.push(q); }
+      }
+      out.push({ id, area });
+    }
+    return { L, out };
+  };
+  for (let k = 0; k < 8; k++) {
+    const e = new Uint8Array(W * H);                       // erode once
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      e[i] = m[i] && m[i - 1] && m[i + 1] && m[i - W] && m[i + W] ? 1 : 0;
+    }
+    m = e;
+    const { L, out } = comps(m);
+    const big = out.filter((c) => c.area >= minPart / (k + 2));
+    if (!big.length) break;
+    if (big.length < 2) continue;
+    // grow the seeds back inside the original region (closest seed wins)
+    const own = new Int32Array(W * H), q = [];
+    const keep = new Set(big.map((c) => c.id));
+    for (let i = 0; i < W * H; i++) if (keep.has(L[i])) { own[i] = L[i]; q.push(i); }
+    for (let h = 0; h < q.length; h++) {
+      const p = q[h], x = p % W, y = (p / W) | 0;
+      for (const n of [x > 0 ? p - 1 : -1, x < W - 1 ? p + 1 : -1, y > 0 ? p - W : -1, y < H - 1 ? p + W : -1])
+        if (n >= 0 && orig[n] && !own[n]) { own[n] = own[p]; q.push(n); }
+    }
+    const parts = big.map((c) => ({ id: c.id, x0: SW, y0: SH, x1: 0, y1: 0, area: 0 }));
+    const byId = new Map(parts.map((pp) => [pp.id, pp]));
+    for (let i = 0; i < W * H; i++) {
+      const pp = byId.get(own[i]); if (!pp) continue;
+      const x = (i % W) + b.x0, y = ((i / W) | 0) + b.y0;
+      pp.area++; if (x < pp.x0) pp.x0 = x; if (x > pp.x1) pp.x1 = x; if (y < pp.y0) pp.y0 = y; if (y > pp.y1) pp.y1 = y;
+    }
+    return parts.filter((pp) => pp.area >= minPart)
+      .map((pp) => ({ ...pp, edge: pp.x0 === 0 || pp.y0 === 0 || pp.x1 === SW - 1 || pp.y1 === SH - 1 }));
+  }
+  return [b];
+}
+function blobBox(b) {
+  const sx = frameCv.width / SW, sy = frameCv.height / SH;
+  return { x: b.x0 * sx, y: b.y0 * sy, w: (b.x1 - b.x0 + 1) * sx, h: (b.y1 - b.y0 + 1) * sy };
+}
+// Look for known products inside a region by checking square windows of a few sizes.
+// Used when products touch each other (one merged region) or when the empty-tray photo is out of date.
+async function scanRegion(R, mask) {
+  // windows a bit bigger than a product, so each one shows a product with some space around it,
+  // like the saved photos do; they may reach outside the region
+  const vw = frameCv.width, vh = frameCv.height, wins = [];
+  for (const f of [0.3, 0.45, 0.6]) {
+    const size = Math.min(f * vh, vw, vh), step = size * 0.35;
+    const xs = [], ys = [];
+    for (let c = R.x + size * 0.3; c <= R.x + R.w - size * 0.3 + 1; c += step) xs.push(c);
+    for (let c = R.y + size * 0.3; c <= R.y + R.h - size * 0.3 + 1; c += step) ys.push(c);
+    if (!xs.length) xs.push(R.x + R.w / 2);
+    if (!ys.length) ys.push(R.y + R.h / 2);
+    for (const cy of ys) for (const cx of xs)
+      wins.push({ x: Math.min(Math.max(0, cx - size / 2), vw - size), y: Math.min(Math.max(0, cy - size / 2), vh - size), w: size, h: size, cx, cy });
+  }
+  const hits = [];
+  for (const w of wins.slice(0, 60)) {
+    if (mask && maskShare(mask, w) < 0.2) continue;     // mostly empty tray: skip
+    const { e } = await embedRect(w);
+    const r = classify(e, null, true);
+    if (r.item) hits.push({ ...r, win: w });
+  }
+  // one product per place: drop a weaker window that overlaps a kept window of the same product,
+  // or whose centre is close to a kept window's centre
+  hits.sort((a, b) => b.score - a.score);
+  const kept = [];
+  for (const h of hits) {
+    const clash = kept.some((k) => {
+      const d = Math.hypot(k.win.cx - h.win.cx, k.win.cy - h.win.cy);
+      return (k.item.name === h.item.name && overlap(k.win, h.win) > 0.3) || d < 0.3 * Math.min(k.win.w, h.win.w);
+    });
+    if (!clash) kept.push(h);
+  }
+  // draw each box inside the region, around the window's centre
+  return kept.map((h) => {
+    const half = h.win.w * 0.35;
+    const x0 = Math.max(R.x, h.win.cx - half), x1 = Math.min(R.x + R.w, h.win.cx + half);
+    const y0 = Math.max(R.y, h.win.cy - half), y1 = Math.min(R.y + R.h, h.win.cy + half);
+    return { item: h.item, score: h.score, box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } };
+  });
+}
+function maskShare(m, w) {
+  const sx = SW / frameCv.width, sy = SH / frameCv.height;
+  const x0 = Math.max(0, Math.floor(w.x * sx)), x1 = Math.min(SW - 1, Math.floor((w.x + w.w) * sx));
+  const y0 = Math.max(0, Math.floor(w.y * sy)), y1 = Math.min(SH - 1, Math.floor((w.y + w.h) * sy));
+  let on = 0, all = 0;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { all++; on += m[y * SW + x]; }
+  return all ? on / all : 0;
+}
+function overlap(a, b) {   // intersection ÷ smaller box
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return (ix * iy) / Math.min(a.w * a.h, b.w * b.h);
 }
 function drawMask(m) {
   const img = mctx.createImageData(SW, SH);
@@ -223,8 +356,8 @@ function drawResults(rs) {
     octx.fillStyle = '#000'; octx.fillText(label, r.box.x + 6, ty + fs);
   }
 }
-function commit(rs) {
-  const sig = rs.map((r) => (r.item ? r.item.id : '?')).sort().join(',');
+function commit(rs, stale = false) {
+  const sig = stale ? 'stale' : rs.map((r) => (r.item ? r.item.id : '?')).sort().join(',');
   const stable = sig === lastSig; lastSig = sig;
   if (!stable || sig === committedSig) return;   // only update after 2 identical frames in a row
   committedSig = sig;
@@ -234,7 +367,7 @@ function commit(rs) {
     const l = lines.get(r.item.id) || { name: r.item.name, price: r.item.price, qty: 0 };
     l.qty++; lines.set(r.item.id, l); total += r.item.price;
   }
-  const bill = { items: [...lines.values()], unknown, total, currency: state.settings.currency, ts: Date.now() };
+  const bill = { items: [...lines.values()], unknown, total, stale, currency: state.settings.currency, ts: Date.now() };
   renderBill(bill);
   if (!serverless) fetch('api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
 }
@@ -243,6 +376,7 @@ function renderBill(b) {
   const ul = $('#billList'); ul.innerHTML = '';
   for (const l of b.items) { const li = document.createElement('li'); li.innerHTML = `<span></span><span>${money(l.price * l.qty)}</span>`; li.firstChild.textContent = `${l.name} · MRP ${money(l.price)}${l.qty > 1 ? ' × ' + l.qty : ''}`; ul.append(li); }
   if (b.unknown) { const li = document.createElement('li'); li.className = 'unk'; li.innerHTML = `<span>⚠ ${b.unknown} item(s) not recognised</span><span>—</span>`; ul.append(li); }
+  if (b.stale) { const li = document.createElement('li'); li.className = 'unk'; li.innerHTML = '<span>⚠ Recalibrate the empty tray</span><span>—</span>'; ul.append(li); }
 }
 async function tick() {
   if (!busy && !paused && model && video.readyState >= 2) {
@@ -491,7 +625,19 @@ function bindUI() {
   $('#ignoreEdge').checked = S.ignoreEdge; $('#ignoreEdge').onchange = (e) => { S.ignoreEdge = e.target.checked; save(); };
   $('#showMask').checked = S.showMask; $('#showMask').onchange = (e) => { S.showMask = e.target.checked; save(); };
   $('#calib').onclick = async () => { await pauseLoop(); try { await calibrate(); } finally { paused = false; } };
-  $('#camSel').onchange = async (e) => { await pauseLoop(); try { await startCam(e.target.value); toast('Camera changed. Calibrate the tray again.'); } finally { paused = false; } };
+  $('#camSel').onchange = async (e) => {
+    await pauseLoop();
+    try {
+      await startCam(e.target.value);
+      state.settings.camId = camId; save();
+      lastSig = committedSig = null;
+      toast(state.bg ? 'Camera changed ✓' : 'Camera changed. In Checkout, press "Calibrate empty tray" once for this camera.');
+    } catch (err) { toast('Could not open that camera: ' + err.message); listCams(); }
+    finally { paused = false; }
+  };
+  $('#camRefresh').onclick = () => listCams();
+  // iPhone (Continuity Camera) appears/disappears while the page is open
+  navigator.mediaDevices.addEventListener && navigator.mediaDevices.addEventListener('devicechange', () => listCams());
   // --- Add stock flow ---
   $('#wSave').onclick = saveDraft;
   $('#wPrice').onkeydown = (e) => { if (e.key === 'Enter') saveDraft(); };
@@ -550,7 +696,9 @@ async function main() {
   if (!window.isSecureContext) { setStatus('Open this page as http://localhost:8000 so the camera is allowed'); }
   try {
     setStatus('Starting camera…');
-    await startCam();
+    // reopen the camera you used last time (e.g. your iPhone); fall back to the default one
+    try { await startCam(state.settings.camId || undefined); }
+    catch (e) { if (!state.settings.camId) throw e; await startCam(); }
     listCams();
   } catch (e) {
     setStatus('Camera blocked: ' + e.message); hint('Allow camera access for this page in your browser, then reload.'); return;

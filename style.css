@@ -99,3 +99,6 @@ button.link.small{font-size:12px;padding:4px 0}
 .slot.drop{border-color:var(--acc);border-style:solid;box-shadow:0 0 0 3px rgba(47,124,246,.35)}
 .shotrow{display:grid;grid-template-columns:1fr auto;gap:8px}
 .shotrow button.big{width:auto}
+.iphone{flex-basis:100%;color:var(--muted)}
+.iphone summary{cursor:pointer;color:var(--acc)}
+.iphone ol{margin:6px 0 0;padding-left:18px}
