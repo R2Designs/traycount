@@ -13,3 +13,9 @@ Phone: open the "Phone display" URL it prints (same Wi-Fi). It only shows the bi
 How it works: empty-tray photo → spots what changed → crops each item → MobileNet v2 (≈2 MB, in-browser)
 fingerprint → nearest match to the photos you taught → price. MRP scan uses Tesseract.js (in-browser OCR).
 Inventory is saved in the browser (localStorage). Use Export/Import to back it up or move it.
+
+## Online version (GitHub Pages)
+
+https://r2designs.github.io/traycount/ runs the same app with no install, on a laptop or a phone (HTTPS, so the camera works).
+The live bill screen on a second phone (display.html) needs `python3 server.py` on the Mac, so it doesn't work there.
+Each device keeps its own inventory in its browser, so use Export/Import to copy it between them.

@@ -28,7 +28,7 @@ const state = {
   bg: null,
 };
 let model = null, stream = null, busy = false, paused = false;
-let lastSig = null, committedSig = null;
+let lastSig = null, committedSig = null, serverless = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const money = (v) => state.settings.currency + (Math.round(v * 100) / 100).toLocaleString('en-IN');
@@ -222,7 +222,7 @@ function commit(rs) {
   }
   const bill = { items: [...lines.values()], unknown, total, currency: state.settings.currency, ts: Date.now() };
   renderBill(bill);
-  fetch('/api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
+  if (!serverless) fetch('api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
 }
 function renderBill(b) {
   $('#total').textContent = money(b.total);
@@ -387,10 +387,15 @@ function bindUI() {
     } catch (err) { toast('That file is not a TrayCount inventory'); }
     e.target.value = '';
   };
-  fetch('/api/info').then((r) => r.json()).then((j) => {
+  fetch('api/info').then((r) => r.json()).then((j) => {
     $('#phoneLink').innerHTML = `On your phone (same Wi-Fi), open <b></b>`;
     $('#phoneLink b').textContent = j.display;
-  }).catch(() => { $('#phoneLink').textContent = 'Start it with "python3 server.py" to show the bill on your phone.'; });
+  }).catch(() => {
+    serverless = true;
+    $('#phoneLink').textContent = location.hostname.endsWith('github.io')
+      ? 'Online version: you can open this same link on your phone and use its camera. The live bill screen on the phone needs "python3 server.py" on the Mac.'
+      : 'Start it with "python3 server.py" to show the bill on your phone.';
+  });
 }
 
 async function main() {

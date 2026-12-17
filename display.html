@@ -26,7 +26,7 @@
   let lastTs = -1;
   async function poll() {
     try {
-      const r = await fetch('/api/bill', { cache: 'no-store' });
+      const r = await fetch('api/bill', { cache: 'no-store' }); if (!r.ok) throw new Error('no server');
       const b = await r.json();
       document.getElementById('foot').textContent = b.ts ? 'Live · updated ' + new Date(b.ts).toLocaleTimeString() : 'Waiting for the counter…';
       document.getElementById('foot').className = 'foot';
@@ -44,7 +44,7 @@
         if (b.unknown) { const li = document.createElement('li'); li.className = 'unk'; li.textContent = '⚠ ' + b.unknown + ' item(s) not recognised'; ul.append(li); }
       }
     } catch (e) {
-      const f = document.getElementById('foot'); f.textContent = 'Lost connection to the counter'; f.className = 'foot off';
+      const f = document.getElementById('foot'); f.textContent = location.hostname.endsWith('github.io') ? 'This bill screen only works when the Mac runs "python3 server.py" (not on the online version).' : 'Lost connection to the counter'; f.className = 'foot off';
     }
     setTimeout(poll, 700);
   }
