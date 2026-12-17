@@ -247,7 +247,7 @@ async function tick() {
 async function pauseLoop() { paused = true; while (busy) await sleep(20); }
 
 // ---------------- Add stock flow: one FRONT photo + one BACK photo, then name + MRP ----------------
-// No tray needed: hold the product inside the guide box (phone back camera is fine).
+// No tray needed: hold the product up to the MacBook camera, inside the guide box.
 // Each photo is the sharpest of a few frames. From that one photo we also store zoomed-in
 // versions, because at checkout the product looks smaller on the tray than in your hand.
 const GUIDE = 0.62, ZOOMS = [1, 0.85, 0.7];
@@ -368,9 +368,9 @@ function saveDraft() {
   if (nextSide()) return toast(`Take the ${nextSide()} photo first`);
   if (!name) { $('#wName').focus(); return toast('Type the product name'); }
   if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the MRP'); }
-  draft.name = name; draft.price = price; draft.updated = Date.now();
+  draft.name = name; draft.price = price;
   state.items = state.items.filter((x) => x.id !== draft.id); state.items.unshift(draft);
-  save(); renderInv(); onItemChanged(draft);
+  save(); renderInv();
   toast(`Saved "${name}" · MRP ${money(price)} ✓`);
   resetDraft();
   $('#wName').value = ''; $('#wPrice').value = '';
@@ -383,9 +383,6 @@ function teach(it) {
   renderDraft(); window.scrollTo({ top: 0, behavior: 'smooth' });
   toast(`Retaking photos of "${it.name}". Take front + back, then Save.`);
 }
-// sync hooks (cloud sync plugs in here)
-function onItemChanged(it) {}
-function onItemDeleted(id) {}
 
 // ---------------- the two flows ----------------
 function setMode(m) {
@@ -427,11 +424,11 @@ function renderInv() {
     li.querySelector('.acts span').textContent = `MRP ${money(it.price)} · ${it.samples.length} photos`;
     const strip = li.querySelector('.strip');
     it.samples.filter((s) => s.t).slice(-6).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
-    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; it.updated = Date.now(); save(); onItemChanged(it); committedSig = null; };
-    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; it.updated = Date.now(); save(); onItemChanged(it); committedSig = null; };
+    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; save(); committedSig = null; };
+    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; save(); committedSig = null; };
     li.querySelector('.teach').onclick = () => teach(it);
     li.querySelector('.clear').onclick = () => { if (confirm(`Remove all photos of "${it.name}"?`)) { it.samples = []; save(); renderInv(); } };
-    li.querySelector('.del').onclick = () => { if (confirm(`Delete "${it.name}"?`)) { state.items = state.items.filter((x) => x !== it); save(); renderInv(); onItemDeleted(it.id); committedSig = null; } };
+    li.querySelector('.del').onclick = () => { if (confirm(`Delete "${it.name}"?`)) { state.items = state.items.filter((x) => x !== it); save(); renderInv(); committedSig = null; } };
     ul.append(li);
   }
 }
@@ -458,10 +455,6 @@ function bindUI() {
   window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
   $('#exportBtn').onclick = async () => {
     const file = new File([JSON.stringify({ app: 'traycount', v: 1, items: serializeItems() })], 'traycount-inventory.json', { type: 'application/json' });
-    // phone: open the share sheet (AirDrop / WhatsApp / Files); laptop: download the file
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'TrayCount inventory' }); return; } catch (e) { if (e.name === 'AbortError') return; }
-    }
     const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
   };
   $('#importFile').onchange = async (e) => {
@@ -484,7 +477,7 @@ function bindUI() {
   }).catch(() => {
     serverless = true;
     $('#phoneLink').textContent = location.hostname.endsWith('github.io')
-      ? 'Online version: you can open this same link on your phone and use its camera. The live bill screen on the phone needs "python3 server.py" on the Mac.'
+      ? 'Online version: to show the bill on your phone too, run "python3 server.py" on the Mac and use http://localhost:8000 instead.'
       : 'Start it with "python3 server.py" to show the bill on your phone.';
   });
 }
