@@ -29,7 +29,15 @@ const state = {
 };
 let model = null, stream = null, busy = false, paused = false;
 let lastSig = null, committedSig = null, serverless = false;
+const hist = [];                               // last few checkout looks, for a steady bill
 let camId = '';
+// tray area for the current camera, in the small 160-px grid (whole view if not set)
+function roiGrid() {
+  const r = (state.settings.rois || {})[camId];
+  if (!r) return { x0: 0, y0: 0, x1: SW - 1, y1: SH - 1, set: false };
+  return { x0: Math.max(0, Math.round(r.x * SW)), y0: Math.max(0, Math.round(r.y * SH)),
+           x1: Math.min(SW - 1, Math.round((r.x + r.w) * SW)), y1: Math.min(SH - 1, Math.round((r.y + r.h) * SH)), set: true };
+}
 let mode = 'checkout';                         // 'checkout' | 'add'  — two separate flows
 let draft = null;                   // product being added in the Add stock flow
 
@@ -60,7 +68,19 @@ function load() {
     Object.assign(state.settings, d.settings || {});
     state.items = (d.items || []).map(hydrate);
     if (d.bg) state._savedBg = d.bg;
+    if (mergeDuplicates()) save();
   } catch (e) { console.warn(e); }
+}
+// Products saved twice with the same name and price become one product (photos combined).
+function mergeDuplicates() {
+  const seen = new Map(); let merged = 0;
+  state.items = state.items.filter((it) => {
+    const k = it.name.trim().toLowerCase() + '|' + it.price;
+    const first = seen.get(k);
+    if (!first) { seen.set(k, it); return true; }
+    first.samples = first.samples.concat(it.samples); merged++; return false;
+  });
+  return merged;
 }
 
 // ---------------- camera ----------------
@@ -129,6 +149,8 @@ function segment(f) {
     const d = Math.abs(f[k] - bg[k] * g) + Math.abs(f[k + 1] - bg[k + 1] * g) + Math.abs(f[k + 2] - bg[k + 2] * g);
     m[i] = d > thr ? 1 : 0;
   }
+  const R = roiGrid();                                // ignore everything outside the tray area
+  if (R.set) for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) if (x < R.x0 || x > R.x1 || y < R.y0 || y > R.y1) m[y * SW + x] = 0;
   m = morph(m, false); m = morph(m, true);           // remove speckle noise
   m = morph(m, true); m = morph(m, true); m = morph(m, false); // close small holes inside an item
 
@@ -147,14 +169,15 @@ function segment(f) {
       if (y < SH - 1 && m[p + SW] && !lab[p + SW]) { lab[p + SW] = id; st[sp++] = p + SW; }
     }
     if (area < minPx) continue;
-    const edge = x0 === 0 || y0 === 0 || x1 === SW - 1 || y1 === SH - 1;
-    // a small thing coming in from the edge is a hand; a big one is products merged with the edge of the tray
-    if (edge && state.settings.ignoreEdge && area < N * 0.08) continue;
+    // touching the edge of the view / tray area = a hand, arm or leg coming in: ignore
+    const edge = x0 <= R.x0 || y0 <= R.y0 || x1 >= R.x1 || y1 >= R.y1;
+    if (edge && state.settings.ignoreEdge) continue;
     blobs.push({ x0, y0, x1, y1, area, edge, id });
   }
   blobs.sort((a, b) => b.area - a.area);
   let changed = 0; for (let i = 0; i < N; i++) changed += m[i];
-  return { mask: m, blobs, changed: changed / N, lab };
+  const roiArea = (R.x1 - R.x0 + 1) * (R.y1 - R.y0 + 1);
+  return { mask: m, blobs, changed: changed / roiArea, lab };
 }
 async function embedBlob(b) {
   const vw = frameCv.width, vh = frameCv.height, sx = vw / SW, sy = vh / SH;
@@ -191,7 +214,8 @@ function classify(e, a, strict = false) {
   for (const [it, s1] of per) if (best && key(it) !== key(best) && s1 > second) second = s1;
   const m = state.settings.match;
   // sure match, or (not when scanning) a weaker match clearly ahead of every other product
-  const ok = bestS >= m || (!strict && bestS >= m - 0.15 && bestS - second >= 0.10);
+  const ok = strict ? bestS >= m && bestS - second >= 0.04
+    : bestS >= m || (bestS >= m - 0.15 && bestS - second >= 0.10);
   return ok ? { item: best, score: bestS } : { item: null, score: bestS, guess: best };
 }
 
@@ -202,6 +226,7 @@ async function detect() {
   if (!state.bg) { hint('Take everything off the tray and press "Calibrate empty tray".'); commit([]); return; }
   const { mask, blobs, changed, lab } = segment(grab());
   if (state.settings.showMask) drawMask(mask);
+  drawRoi();
   // most of the picture changed: the camera, tray, cloth or light moved. Don't guess.
   if (changed > 0.55) {
     hint('⚠ The view no longer matches the empty-tray photo (camera, tray, cloth or light moved). Take everything off the tray and press "Calibrate empty tray".');
@@ -220,9 +245,18 @@ async function detect() {
       if (r.item || !part.edge) results.push(r);
     }
   }
-  if (!paused) hint(!state.items.length ? 'No products yet. Add them in the "Add stock" tab.' : blobs.length ? '' : 'Tray is empty.');
-  drawResults(results);
-  commit(results);
+  // the same product found twice in one place (or two labels on one spot): keep the best
+  results.sort((a, b) => (b.score || 0) - (a.score || 0));
+  const final = [];
+  for (const r of results) {
+    const dup = final.some((k) => overlap(k.box, r.box) > 0.6 || (r.item && k.item && k.item.id === r.item.id && overlap(k.box, r.box) > 0.2));
+    if (!dup) final.push(r);
+  }
+  if (!paused) hint(!state.items.length ? 'No products yet. Add them in the "Add stock" tab.'
+    : !roiGrid().set ? 'Tip: press "Set tray area" and drag a box around the tray, so hands, legs and the floor are ignored.'
+    : blobs.length ? '' : 'Tray is empty.');
+  drawResults(final);
+  commit(final);
 }
 // Split one region into separate products: shrink it step by step until it falls apart into
 // several solid pieces, then grow those pieces back to fill the original region.
@@ -276,6 +310,37 @@ function splitBlob(lab, b) {
       .map((pp) => ({ ...pp, edge: pp.x0 === 0 || pp.y0 === 0 || pp.x1 === SW - 1 || pp.y1 === SH - 1 }));
   }
   return [b];
+}
+function drawRoi() {
+  const R = roiGrid(); if (!R.set) return;
+  const sx = frameCv.width / SW, sy = frameCv.height / SH, lw = Math.max(2, overlay.width / 500);
+  octx.setLineDash([lw * 5, lw * 4]); octx.strokeStyle = 'rgba(255,255,255,.7)'; octx.lineWidth = lw;
+  octx.strokeRect(R.x0 * sx, R.y0 * sy, (R.x1 - R.x0 + 1) * sx, (R.y1 - R.y0 + 1) * sy); octx.setLineDash([]);
+}
+// "Set tray area": drag a box on the camera picture
+async function setTrayArea() {
+  await pauseLoop();
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  hint('Drag a box around the tray (a little bigger than the tray). Click once without dragging to remove the tray area.');
+  overlay.classList.add('drawing');
+  const pt = (e) => { const b = overlay.getBoundingClientRect(); return { x: Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), y: Math.min(1, Math.max(0, (e.clientY - b.top) / b.height)) }; };
+  const r = await new Promise((done) => {
+    let a = null;
+    overlay.onpointerdown = (e) => { a = pt(e); overlay.setPointerCapture(e.pointerId); };
+    overlay.onpointermove = (e) => {
+      if (!a) return; const b = pt(e);
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+      octx.strokeStyle = '#2f7cf6'; octx.lineWidth = Math.max(3, overlay.width / 300);
+      octx.strokeRect(Math.min(a.x, b.x) * overlay.width, Math.min(a.y, b.y) * overlay.height, Math.abs(b.x - a.x) * overlay.width, Math.abs(b.y - a.y) * overlay.height);
+    };
+    overlay.onpointerup = (e) => { const b = pt(e); done(a && { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) }); };
+  });
+  overlay.onpointerdown = overlay.onpointermove = overlay.onpointerup = null;
+  overlay.classList.remove('drawing');
+  const rois = { ...(state.settings.rois || {}) };
+  if (r && r.w > 0.05 && r.h > 0.05) { rois[camId] = r; toast('Tray area saved ✓'); } else { delete rois[camId]; toast('Tray area removed: the whole picture is used'); }
+  state.settings.rois = rois; save();
+  hist.length = 0; lastSig = committedSig = null; hint(''); paused = false;
 }
 function blobBox(b) {
   const sx = frameCv.width / SW, sy = frameCv.height / SH;
@@ -357,17 +422,24 @@ function drawResults(rs) {
   }
 }
 function commit(rs, stale = false) {
-  const sig = stale ? 'stale' : rs.map((r) => (r.item ? r.item.id : '?')).sort().join(',');
-  const stable = sig === lastSig; lastSig = sig;
-  if (!stable || sig === committedSig) return;   // only update after 2 identical frames in a row
-  committedSig = sig;
-  const lines = new Map(); let unknown = 0, total = 0;
-  for (const r of rs) {
-    if (!r.item) { unknown++; continue; }
-    const l = lines.get(r.item.id) || { name: r.item.name, price: r.item.price, qty: 0 };
-    l.qty++; lines.set(r.item.id, l); total += r.item.price;
+  // the camera picture flickers, so the bill uses the middle value of the last 5 looks
+  hist.push({ counts: rs.reduce((m, r) => (r.item && m.set(r.item.id, (m.get(r.item.id) || 0) + 1), m), new Map()),
+              unk: rs.filter((r) => !r.item).length, stale });
+  if (hist.length > 5) hist.shift();
+  const mid = (a) => { a = [...a].sort((x, y) => x - y); return a[a.length >> 1]; };
+  const isStale = mid(hist.map((h) => (h.stale ? 1 : 0))) === 1;
+  const lines = []; let total = 0;
+  if (!isStale) for (const id of new Set(hist.flatMap((h) => [...h.counts.keys()]))) {
+    const qty = mid(hist.map((h) => h.counts.get(id) || 0));
+    const it = state.items.find((x) => x.id === id);
+    if (qty > 0 && it) { lines.push({ name: it.name, price: it.price, qty }); total += it.price * qty; }
   }
-  const bill = { items: [...lines.values()], unknown, total, stale, currency: state.settings.currency, ts: Date.now() };
+  lines.sort((a, b) => a.name.localeCompare(b.name));
+  const unknown = isStale ? 0 : mid(hist.map((h) => h.unk));
+  const sig = JSON.stringify([lines, unknown, isStale]);
+  if (sig === committedSig) return;
+  committedSig = sig;
+  const bill = { items: lines, unknown, total, stale: isStale, currency: state.settings.currency, ts: Date.now() };
   renderBill(bill);
   if (!serverless) fetch('api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
 }
@@ -553,6 +625,7 @@ function saveDraft() {
   if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the MRP'); }
   draft.name = name; draft.price = price;
   state.items = state.items.filter((x) => x.id !== draft.id); state.items.unshift(draft);
+  if (mergeDuplicates()) toast(`Added these photos to the existing "${name}"`);
   save(); renderInv();
   toast(`Saved "${name}" · MRP ${money(price)} ✓`);
   resetDraft();
@@ -573,7 +646,8 @@ function setMode(m) {
   if (location.hash !== '#' + mode) history.replaceState(null, '', '#' + mode);
   $('#view-checkout').hidden = mode !== 'checkout';
   $('#view-add').hidden = mode !== 'add';
-  $('#calib').hidden = $('.settings').hidden = mode === 'add';   // tray tools only matter at checkout
+  $('#calib').hidden = $('#roiBtn').hidden = $('.settings').hidden = mode === 'add';
+  hist.length = 0;   // tray tools only matter at checkout
   document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.mode === mode));
   octx.clearRect(0, 0, overlay.width, overlay.height);
   lastSig = committedSig = null;
@@ -607,8 +681,8 @@ function renderInv() {
     li.querySelector('.acts span').textContent = `MRP ${money(it.price)} · ${it.samples.length} photos`;
     const strip = li.querySelector('.strip');
     it.samples.filter((s) => s.t).slice(-6).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
-    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; save(); committedSig = null; };
-    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; save(); committedSig = null; };
+    li.querySelector('.nm').onchange = (e) => { it.name = e.target.value.trim() || it.name; if (mergeDuplicates()) { toast(`Merged with the other "${it.name}" ✓`); renderInv(); } save(); committedSig = null; };
+    li.querySelector('.pr').onchange = (e) => { it.price = +e.target.value || 0; if (mergeDuplicates()) { toast(`Merged with the other "${it.name}" ✓`); renderInv(); } save(); committedSig = null; };
     li.querySelector('.teach').onclick = () => teach(it);
     li.querySelector('.clear').onclick = () => { if (confirm(`Remove all photos of "${it.name}"?`)) { it.samples = []; save(); renderInv(); } };
     li.querySelector('.del').onclick = () => { if (confirm(`Delete "${it.name}"?`)) { state.items = state.items.filter((x) => x !== it); save(); renderInv(); committedSig = null; } };
@@ -636,6 +710,7 @@ function bindUI() {
     finally { paused = false; }
   };
   $('#camRefresh').onclick = () => listCams();
+  $('#roiBtn').onclick = () => { if (mode === 'checkout') setTrayArea(); };
   // iPhone (Continuity Camera) appears/disappears while the page is open
   navigator.mediaDevices.addEventListener && navigator.mediaDevices.addEventListener('devicechange', () => listCams());
   // --- Add stock flow ---
