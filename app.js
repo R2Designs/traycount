@@ -66,7 +66,7 @@ function load() {
 async function startCam(deviceId) {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   const v = { width: { ideal: 1280 }, height: { ideal: 720 } };
-  if (deviceId) v.deviceId = { exact: deviceId };
+  if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: 'environment' };   // phone: back camera
   stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: v });
   video.srcObject = stream;
   await video.play();
@@ -157,10 +157,14 @@ async function embedBlob(b) {
   const side = Math.min(Math.max(x1 - x0, y1 - y0) * 1.2, vw, vh);
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const ox = Math.min(Math.max(0, cx - side / 2), vw - side), oy = Math.min(Math.max(0, cy - side / 2), vh - side);
-  cctx.drawImage(frameCv, ox, oy, side, side, 0, 0, CROP, CROP);
+  const { e } = await embedRect({ x: ox, y: oy, w: side, h: side });
+  return { e, box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } };
+}
+async function embedRect(r) {
+  cctx.drawImage(frameCv, r.x, r.y, r.w, r.h, 0, 0, CROP, CROP);
   const t = tf.tidy(() => { const e = model.infer(crop, true).squeeze(); return e.div(e.norm()); });
   const e = new Float32Array(await t.data()); t.dispose();
-  return { e, box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } };
+  return { e, box: r };
 }
 function classify(e, a) {
   let best = null, bestS = -1;
@@ -246,96 +250,144 @@ async function pauseLoop() { paused = true; while (busy) await sleep(20); }
 function makeSample(e, b) {
   const tc = document.createElement('canvas'); tc.width = tc.height = 56;
   tc.getContext('2d').drawImage(crop, 0, 0, 56, 56);   // crop canvas holds the last embedded item
-  return { ...packEmb(e), a: b.area / N, t: tc.toDataURL('image/jpeg', 0.7), e };
+  return { ...packEmb(e), a: b ? b.area / N : null, t: tc.toDataURL('image/jpeg', 0.7), e };
 }
-// manual "add more photos" for an item already in the inventory list
+// "+ Photos" on an item already in the inventory: hold it in the box, 5 photos
 async function teach(it, shots = 5) {
   if (!model) return toast('Model still loading…');
-  if (!state.bg) return toast('Calibrate the empty tray first');
   await pauseLoop();
   try {
     for (let k = 0; k < shots; k++) {
-      hint(`Adding photos of "${it.name}": ${k + 1}/${shots}. Turn or move it a little.`);
+      hint(`Adding photos of "${it.name}": ${k + 1}/${shots}. Hold it in the box and turn it a little.`);
       await sleep(800);
       snap();
       octx.clearRect(0, 0, overlay.width, overlay.height);
-      const { blobs } = segment(grab());
-      if (!blobs.length) { toast('No item found on the tray'); continue; }
-      if (blobs.length > 1) toast('More than one thing on the tray, so only the biggest was used');
-      const { e, box } = await embedBlob(blobs[0]);
-      octx.strokeStyle = '#2f7cf6'; octx.lineWidth = 4; octx.strokeRect(box.x, box.y, box.w, box.h);
-      it.samples.push(makeSample(e, blobs[0]));
+      const r = guideRect();
+      drawGuide(r, '#2f7cf6', `${k + 1}/${shots}`);
+      const { e } = await embedRect(r);
+      it.samples.push(makeSample(e, null));
     }
     save(); renderInv(); toast(`"${it.name}" now has ${it.samples.length} photos`);
   } finally { hint(''); lastSig = committedSig = null; paused = false; }
 }
 
-// ---------------- Add stock flow: put it on the tray, it learns the look while you type name + MRP ----------------
-const CAP_PHOTOS = 8, CAP_GAP_MS = 600;
+// ---------------- Add stock flow: hold the product up to the camera and turn it ----------------
+// No tray needed. Whatever is inside the guide box is the product. A photo is kept automatically
+// whenever the view is steady AND shows an angle it hasn't seen yet. Confidence = how well the photos
+// it already has can recognise the angles you're showing now (plus enough different photos).
+const GUIDE = 0.62, NEW_VIEW = 0.92, KNOWN = 0.82, MIN_PHOTOS = 5, WINDOW = 20, MAX_PHOTOS = 30, CAP_GAP_MS = 350;
 const newDraft = () => ({ id: uid(), name: '', price: 0, samples: [] });
-let capTarget = CAP_PHOTOS, lastCap = 0, needEmpty = false;
+let lastCap = 0, sharpRef = 0, recent = [], lastSaved = null, conf = 0, lookalike = null;
 draft = newDraft();
 
+const dot = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d += a[i] * b[i]; return d; };
+function guideRect() {
+  const vw = frameCv.width, vh = frameCv.height, s = Math.min(vw, vh) * GUIDE;
+  return { x: (vw - s) / 2, y: (vh - s) / 2, w: s, h: s };
+}
+// contrast: is there something with detail in the box? (a blank wall has almost none)
+// sharpness: edge strength, drops when the product is moving fast and the photo is blurred
+function boxQuality(r) {
+  const Z = 96; sctx.drawImage(frameCv, r.x, r.y, r.w, r.h, 0, 0, Z, Z);
+  const d = sctx.getImageData(0, 0, Z, Z).data, g = new Float32Array(Z * Z);
+  let s = 0, s2 = 0;
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) { const v = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]; g[i] = v; s += v; s2 += v * v; }
+  const n = Z * Z, contrast = Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2));
+  let e = 0;
+  for (let y = 1; y < Z - 1; y++) for (let x = 1; x < Z - 1; x++) { const i = y * Z + x; e += Math.abs(4 * g[i] - g[i - 1] - g[i + 1] - g[i - Z] - g[i + Z]); }
+  return { contrast, sharp: e / ((Z - 2) * (Z - 2)) };
+}
 function setCap(text, cls = '') { const el = $('#capState'); el.textContent = text; el.className = 'capstate ' + cls; }
-function drawBox(box, color, label) {
-  const lw = Math.max(2, overlay.width / 400), fs = Math.max(14, overlay.width / 55);
-  octx.strokeStyle = color; octx.lineWidth = lw; octx.strokeRect(box.x, box.y, box.w, box.h);
+function setConf(p) {
+  conf = p;
+  $('#confBar span').style.width = p + '%';
+  $('#confBar').className = 'confbar ' + (p >= 90 ? 'good' : p >= 60 ? 'mid' : '');
+  $('#confPct').textContent = draft.samples.length ? p + '%' : '';
+}
+function drawGuide(r, color, label) {
+  const lw = Math.max(3, overlay.width / 300), fs = Math.max(14, overlay.width / 50);
+  octx.setLineDash([lw * 4, lw * 3]); octx.strokeStyle = color; octx.lineWidth = lw;
+  octx.strokeRect(r.x, r.y, r.w, r.h); octx.setLineDash([]);
   if (!label) return;
   octx.font = `600 ${fs}px -apple-system, sans-serif`;
-  const tw = octx.measureText(label).width + 12, ty = Math.max(0, box.y - fs - 8);
-  octx.fillStyle = color; octx.fillRect(box.x, ty, tw, fs + 8);
-  octx.fillStyle = '#000'; octx.fillText(label, box.x + 6, ty + fs);
+  const tw = octx.measureText(label).width + 14, ty = Math.max(0, r.y - fs - 10);
+  octx.fillStyle = color; octx.fillRect(r.x, ty, tw, fs + 10);
+  octx.fillStyle = '#000'; octx.fillText(label, r.x + 7, ty + fs + 2);
+}
+function bestSim(e, samples) { let m = 0; for (const s of samples) { const d = dot(e, s.e); if (d > m) m = d; } return m; }
+function findLookalike() {
+  // which saved product do this product's photos resemble most? (checkout might mix them up)
+  let best = null, bestV = 0;
+  for (const it of state.items) {
+    if (!it.samples.length) continue;
+    let tot = 0; for (const s of draft.samples) tot += bestSim(s.e, it.samples);
+    const v = tot / draft.samples.length;
+    if (v > bestV) { bestV = v; best = it; }
+  }
+  return bestV >= 0.80 ? { item: best, v: bestV } : null;
 }
 async function addTick() {
   snap();
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  if (!state.bg) return setCap('First take everything off the tray and press "Calibrate empty tray".', 'warn');
-  const { mask, blobs } = segment(grab());
-  if (state.settings.showMask) drawMask(mask);
+  const r = guideRect();
+  const q = boxQuality(r);
+  if (q.contrast < 14) {
+    drawGuide(r, '#ffffff', null);
+    return setCap(lastSaved ? `Saved "${lastSaved}" ✓ Show the next product inside the box.` : 'Hold the product inside the box.', lastSaved ? 'good' : '');
+  }
+  const { e } = await embedRect(r);
+  sharpRef = Math.max(q.sharp, sharpRef * 0.97);          // remembers how sharp a still photo is
+  const steady = q.sharp >= sharpRef * 0.55;              // much blurrier than that = moving too fast
+  // right after saving, wait until a different product is shown
+  if (lastSaved) {
+    const prev = state.items[0];
+    if (prev && bestSim(e, prev.samples) > 0.80) { drawGuide(r, '#22c55e', 'Saved ✓'); return setCap(`Saved "${lastSaved}" ✓ Show the next product.`, 'good'); }
+    lastSaved = null;
+  }
+  const n0 = draft.samples.length;
+  let near = bestSim(e, draft.samples);
+  if (steady && (n0 === 0 || near < NEW_VIEW) && n0 < MAX_PHOTOS && performance.now() - lastCap > CAP_GAP_MS) {
+    draft.samples.push(makeSample(e, null)); lastCap = performance.now(); near = 1; renderDraft();
+    if (draft.samples.length % 3 === 0) lookalike = findLookalike();
+  }
+  if (steady) { recent.push(near); if (recent.length > WINDOW) recent.shift(); }
   const n = draft.samples.length;
-  if (!blobs.length) {
-    needEmpty = false; $('#dupNote').hidden = true;
-    return setCap(n ? `✓ Learned its look (${n} photos). Type the name and MRP, then Save.` : 'Put one product on the tray.', n ? 'good' : '');
-  }
-  if (needEmpty) return setCap('Saved ✓ Take that product off the tray, then put the next one.', 'good');
-  if (blobs.length > 1) {
-    blobs.forEach((b) => drawBox(blobBox(b), '#f59e0b'));
-    return setCap('Only one product on the tray at a time, please.', 'warn');
-  }
-  const b = blobs[0];
-  const { e, box } = await embedBlob(b);
-  // already in the inventory? (warn so the same product isn't added twice)
-  const m = state.items.length ? classify(e, b.area / N) : { item: null };
+  // confidence = share of the last few seconds of views it already recognises,
+  // scaled down until it has watched long enough, capped until it has enough different photos
+  const coverage = recent.length ? recent.filter((v) => v >= KNOWN).length / recent.length : 0;
+  let p = Math.round(100 * coverage * Math.min(1, recent.length / WINDOW));
+  if (n < MIN_PHOTOS) p = Math.min(p, 50 + n * 6);
+  if (lookalike) p = Math.min(p, 70);
+  setConf(p);
   const dup = $('#dupNote');
-  if (m.item && !$('#wName').value.trim()) { dup.hidden = false; dup.textContent = `Looks like "${m.item.name}" (MRP ${money(m.item.price)}), which is already saved.`; }
+  if (lookalike) { dup.hidden = false; dup.textContent = `⚠ Looks a lot like "${lookalike.item.name}" (MRP ${money(lookalike.item.price)}). If it's the same product, don't save it again. If it's different, show more of the sides that differ.`; }
   else dup.hidden = true;
-  if (n < capTarget && performance.now() - lastCap > CAP_GAP_MS) {
-    draft.samples.push(makeSample(e, b)); lastCap = performance.now(); renderDraft();
-  }
-  const k = draft.samples.length;
-  drawBox(box, '#2f7cf6', k < capTarget ? `Photo ${k}/${capTarget}` : 'Learned ✓');
-  setCap(k < capTarget ? `Taking photos ${k}/${capTarget}… turn the product a little` : `✓ Learned its look (${k} photos). Type the name and MRP, then Save.`, k < capTarget ? '' : 'good');
-}
-function blobBox(b) {
-  const sx = frameCv.width / SW, sy = frameCv.height / SH;
-  return { x: b.x0 * sx, y: b.y0 * sy, w: (b.x1 - b.x0 + 1) * sx, h: (b.y1 - b.y0 + 1) * sy };
+  const color = p >= 90 ? '#22c55e' : !steady ? '#f59e0b' : '#2f7cf6';
+  drawGuide(r, color, `${n} photos · ${p}%`);
+  if (!steady) setCap('Too blurry. Turn it a little slower…');
+  else if (p >= 90) setCap('✓ Got it. I can recognise this product. Type the name and MRP, then Save.', 'good');
+  else if (n < MIN_PHOTOS) setCap(`Learning… turn it to show other sides (${n}/${MIN_PHOTOS} views).`);
+  else setCap(`Learning ${p}%: keep turning it, show the front, back and sides.`);
 }
 function renderDraft() {
   const strip = $('#wStrip'); strip.innerHTML = '';
   draft.samples.slice(-15).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
+  if (!draft.samples.length) setConf(0);
 }
+function resetDraft() { draft = newDraft(); recent = []; sharpRef = 0; lookalike = null; $('#dupNote').hidden = true; renderDraft(); }
 function saveDraft() {
   const name = $('#wName').value.trim(), price = +$('#wPrice').value;
-  if (!draft.samples.length) return toast('Put the product on the tray first so it can learn what it looks like');
+  if (!draft.samples.length) return toast('Show the product to the camera first so it can learn what it looks like');
   if (!name) { $('#wName').focus(); return toast('Type the product name'); }
   if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the MRP'); }
+  if (conf < 60 && !confirm(`Confidence is only ${conf}%. Checkout may not recognise it well. Save anyway?`)) return;
   draft.name = name; draft.price = price;
   state.items.unshift(draft);
   save(); renderInv();
   toast(`Saved "${name}" · MRP ${money(price)} ✓`);
-  draft = newDraft(); capTarget = CAP_PHOTOS; needEmpty = true;
-  $('#wName').value = ''; $('#wPrice').value = ''; $('#dupNote').hidden = true;
-  renderDraft(); $('#wName').focus();
+  lastSaved = name;
+  resetDraft();
+  $('#wName').value = ''; $('#wPrice').value = '';
 }
 
 // ---------------- the two flows ----------------
@@ -344,11 +396,12 @@ function setMode(m) {
   if (location.hash !== '#' + mode) history.replaceState(null, '', '#' + mode);
   $('#view-checkout').hidden = mode !== 'checkout';
   $('#view-add').hidden = mode !== 'add';
+  $('#calib').hidden = $('.settings').hidden = mode === 'add';   // tray tools only matter at checkout
   document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.mode === mode));
   octx.clearRect(0, 0, overlay.width, overlay.height);
   lastSig = committedSig = null;
   hint('');
-  if (mode === 'add') { needEmpty = false; setTimeout(() => $('#wName').focus(), 0); }
+  if (mode === 'add') { recent = []; sharpRef = 0; }
 }
 
 // ---------------- UI ----------------
@@ -400,13 +453,16 @@ function bindUI() {
   $('#wSave').onclick = saveDraft;
   $('#wPrice').onkeydown = (e) => { if (e.key === 'Enter') saveDraft(); };
   $('#wName').onkeydown = (e) => { if (e.key === 'Enter') $('#wPrice').focus(); };
-  $('#wRetake').onclick = () => { draft.samples = []; capTarget = CAP_PHOTOS; needEmpty = false; renderDraft(); };
-  $('#wMore').onclick = () => { capTarget = draft.samples.length + 5; needEmpty = false; };
+  $('#wRetake').onclick = () => { lastSaved = null; resetDraft(); };
   document.querySelectorAll('.tabs a').forEach((a) => { a.onclick = (e) => { e.preventDefault(); setMode(a.dataset.mode); }; });
   window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
-  $('#exportBtn').onclick = () => {
-    const blob = new Blob([JSON.stringify({ app: 'traycount', v: 1, items: serializeItems() })], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'traycount-inventory.json'; a.click();
+  $('#exportBtn').onclick = async () => {
+    const file = new File([JSON.stringify({ app: 'traycount', v: 1, items: serializeItems() })], 'traycount-inventory.json', { type: 'application/json' });
+    // phone: open the share sheet (AirDrop / WhatsApp / Files); laptop: download the file
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'TrayCount inventory' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
   };
   $('#importFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
@@ -414,7 +470,10 @@ function bindUI() {
       const d = JSON.parse(await f.text());
       const incoming = (d.items || []).map(hydrate);
       const ids = new Set(state.items.map((i) => i.id));
-      for (const it of incoming) if (!ids.has(it.id)) state.items.push(it);
+      for (const it of incoming) {
+        if (!ids.has(it.id)) state.items.push(it);
+        else Object.assign(state.items.find((x) => x.id === it.id), it);   // same product: take the imported version
+      }
       save(); renderInv(); toast(`Imported ${incoming.length} items`);
     } catch (err) { toast('That file is not a TrayCount inventory'); }
     e.target.value = '';

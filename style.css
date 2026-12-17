@@ -81,3 +81,10 @@ button.link{background:none;border:0;color:var(--acc);padding:8px 0;display:bloc
 .capstate.good{border-color:var(--ok);color:var(--ok)}
 .capstate.warn{border-color:var(--warn);color:var(--warn)}
 .dup{margin-top:8px;font-size:13px;color:var(--warn)}
+/* ---- handheld add: confidence ---- */
+.confrow{display:flex;align-items:center;gap:10px;margin-top:10px}
+.confbar{flex:1;height:10px;border-radius:6px;background:#0f1218;border:1px solid var(--line);overflow:hidden}
+.confbar span{display:block;height:100%;width:0;background:var(--acc);transition:width .25s}
+.confbar.mid span{background:var(--warn)}
+.confbar.good span{background:var(--ok)}
+#confPct{min-width:42px;text-align:right;font-variant-numeric:tabular-nums}
