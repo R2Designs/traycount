@@ -29,6 +29,8 @@ const state = {
 };
 let model = null, stream = null, busy = false, paused = false;
 let lastSig = null, committedSig = null, serverless = false;
+let mode = 'checkout';                         // 'checkout' | 'add'  — two separate flows
+let draft = null, wStep = 1;                   // product being added in the Add stock flow
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const money = (v) => state.settings.currency + (Math.round(v * 100) / 100).toLocaleString('en-IN');
@@ -185,7 +187,7 @@ async function detect() {
     const { e, box } = await embedBlob(b);
     results.push({ ...classify(e, b.area / N), box });
   }
-  if (!paused) hint(!state.items.length ? 'Add an inventory item on the right, then teach it.' : blobs.length ? '' : 'Tray is empty.');
+  if (!paused) hint(!state.items.length ? 'No products yet. Add them in the "Add stock" tab.' : blobs.length ? '' : 'Tray is empty.');
   drawResults(results);
   commit(results);
 }
@@ -231,7 +233,7 @@ function renderBill(b) {
   if (b.unknown) { const li = document.createElement('li'); li.className = 'unk'; li.innerHTML = `<span>⚠ ${b.unknown} item(s) not recognised</span><span>—</span>`; ul.append(li); }
 }
 async function tick() {
-  if (!busy && !paused && model && video.readyState >= 2) {
+  if (mode === 'checkout' && !busy && !paused && model && video.readyState >= 2) {
     busy = true;
     try { await detect(); } catch (e) { console.error(e); }
     busy = false;
@@ -302,26 +304,61 @@ async function scanLabel() {
     $('#scanResult').hidden = false;
     $('#scanImg').src = preview;
     $('#scanText').textContent = data.text.trim() || '(nothing readable)';
+    const info = $('#scanInfo');
     if (r.mrp != null) {
-      $('#newPrice').value = r.mrp;
-      let info = `Found MRP ${money(r.mrp)}`;
-      if (r.confidence !== 'high') info += ' (check this one';
-      if (r.candidates[0] && r.candidates[0].maybeRupeeAsTwo) info += `, ₹ may have been read as "2", so it might really be ${money(r.candidates[0].alt)}`;
-      if (r.confidence !== 'high') info += ')';
-      $('#scanInfo').textContent = info + '. Type the name and press Add.';
+      $('#wPrice').value = r.mrp;
+      let t = `✓ Found MRP ${money(r.mrp)}`;
+      if (r.candidates[0] && r.candidates[0].maybeRupeeAsTwo) t += `. ₹ may have been read as "2", so it might really be ${money(r.candidates[0].alt)}. Please check`;
+      else if (r.confidence !== 'high') t += '. Please check it';
+      info.textContent = t + '.';
+      info.className = r.confidence === 'high' ? 'good' : 'warn';
     } else {
-      $('#scanInfo').textContent = 'Couldn\'t find an MRP. Move the label closer, keep it flat and well lit, then try again (or type the price).';
+      $('#wPrice').value = '';
+      info.textContent = 'Couldn\'t find an MRP. Type it below, or go back and scan again with the label closer, flat and well lit.';
+      info.className = 'warn';
     }
-    if (r.name && !$('#newName').value) $('#newName').value = r.name;
-    $('#newName').focus();
+    $('#wName').value = r.name || '';
+    gotoStep(2);
   } catch (e) {
     console.error(e); toast('OCR failed: ' + e.message);
   } finally { hint(''); paused = false; btn.disabled = false; }
 }
 
+// ---------------- the two flows ----------------
+function setMode(m) {
+  mode = m === 'add' ? 'add' : 'checkout';
+  if (location.hash !== '#' + mode) history.replaceState(null, '', '#' + mode);
+  $('#view-checkout').hidden = mode !== 'checkout';
+  $('#view-add').hidden = mode !== 'add';
+  document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.mode === mode));
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  lastSig = committedSig = null;
+  hint('');
+  if (mode === 'add') gotoStep(wStep);
+}
+function gotoStep(n) {
+  wStep = n;
+  document.querySelectorAll('.step').forEach((s) => { s.hidden = +s.dataset.step !== n; });
+  document.querySelectorAll('.steps li').forEach((li) => {
+    const s = +li.dataset.step; li.classList.toggle('on', s === n); li.classList.toggle('done', s < n);
+  });
+  if (n === 1) { draft = null; $('#scanResult').hidden = true; }
+  if (n === 2) setTimeout(() => ($('#wName').value ? $('#wPrice') : $('#wName')).focus(), 0);
+  if (n === 3) renderDraft();
+}
+function renderDraft() {
+  if (!draft) return;
+  $('#wNameShow').textContent = draft.name;
+  $('#wCount').textContent = draft.samples.length ? `${draft.samples.length} photos ✓` : 'no photos yet';
+  const strip = $('#wStrip'); strip.innerHTML = '';
+  draft.samples.slice(-15).forEach((s) => { const im = new Image(); im.src = s.t; strip.append(im); });
+  $('#wTeach').textContent = draft.samples.length ? 'Take 5 more photos' : 'Take 5 photos';
+}
+
 // ---------------- UI ----------------
 function renderInv() {
   const ul = $('#invList'); ul.innerHTML = '';
+  $('#invCount').textContent = state.items.length ? `(${state.items.length})` : '';
   if (!state.items.length) { ul.innerHTML = '<li class="muted" style="display:block">No items yet.</li>'; return; }
   for (const it of state.items) {
     const li = document.createElement('li');
@@ -363,15 +400,33 @@ function bindUI() {
   $('#showMask').checked = S.showMask; $('#showMask').onchange = (e) => { S.showMask = e.target.checked; save(); };
   $('#calib').onclick = async () => { await pauseLoop(); try { await calibrate(); } finally { paused = false; } };
   $('#camSel').onchange = async (e) => { await pauseLoop(); try { await startCam(e.target.value); toast('Camera changed. Calibrate the tray again.'); } finally { paused = false; } };
+  // --- Add stock flow ---
   $('#scanBtn').onclick = scanLabel;
-  $('#addForm').onsubmit = (e) => {
-    e.preventDefault();
-    const name = $('#newName').value.trim(), price = +$('#newPrice').value;
-    if (!name) return;
-    state.items.unshift({ id: uid(), name, price, samples: [] });
-    $('#newName').value = ''; $('#newPrice').value = ''; $('#scanResult').hidden = true;
-    save(); renderInv(); toast(`Added "${name}". Put it on the tray and press Teach.`);
+  $('#skipScan').onclick = () => { $('#scanResult').hidden = true; $('#wName').value = ''; $('#wPrice').value = ''; gotoStep(2); };
+  $('#back1').onclick = () => gotoStep(1);
+  $('#back2').onclick = () => gotoStep(2);
+  $('#toStep3').onclick = () => {
+    const name = $('#wName').value.trim(), price = +$('#wPrice').value;
+    if (!name) { $('#wName').focus(); return toast('Type the product name'); }
+    if (!(price > 0)) { $('#wPrice').focus(); return toast('Type the price'); }
+    if (!draft) draft = { id: uid(), name, price, samples: [] };
+    draft.name = name; draft.price = price;
+    gotoStep(3);
   };
+  $('#wTeach').onclick = async () => {
+    const b = $('#wTeach'); b.disabled = true;
+    try { await teach(draft); } finally { b.disabled = false; renderDraft(); }
+  };
+  $('#wSave').onclick = () => {
+    if (!draft) return;
+    state.items.unshift(draft);
+    const n = draft;
+    draft = null; save(); renderInv();
+    toast(n.samples.length ? `Saved "${n.name}" ✓ Scan the next product.` : `Saved "${n.name}". Teach it later so checkout can recognise it.`);
+    gotoStep(1);
+  };
+  document.querySelectorAll('.tabs a').forEach((a) => { a.onclick = (e) => { e.preventDefault(); setMode(a.dataset.mode); }; });
+  window.addEventListener('hashchange', () => setMode(location.hash === '#add' ? 'add' : 'checkout'));
   $('#exportBtn').onclick = () => {
     const blob = new Blob([JSON.stringify({ app: 'traycount', v: 1, items: serializeItems() })], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'traycount-inventory.json'; a.click();
@@ -400,6 +455,7 @@ function bindUI() {
 
 async function main() {
   load(); bindUI(); renderInv();
+  setMode(location.hash === '#add' ? 'add' : 'checkout');
   if (!window.isSecureContext) { setStatus('Open this page as http://localhost:8000 so the camera is allowed'); }
   try {
     setStatus('Starting camera…');

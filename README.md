@@ -5,7 +5,7 @@ Phone: open the "Phone display" URL it prints (same Wi-Fi). It only shows the bi
 
 | File | What it does |
 |---|---|
-| index.html / app.js / style.css | Counter app: camera, finding items on the tray, recognising them, inventory, MRP scan |
+| index.html / app.js / style.css | Two screens: **Checkout** (`#checkout`: tray → bill) and **Add stock** (`#add`: scan MRP → name & price → teach look → save) |
 | mrp.js | Pulls MRP / name / net qty out of OCR text from Indian labels |
 | display.html | Bill screen for the phone |
 | server.py | Serves the files and passes the current bill to the phone (stdlib only) |
