@@ -25,7 +25,6 @@ const state = {
 };
 let stream = null, busy = false, paused = false, camId = '', serverless = false;
 let committedSig = null, bankDirty = true;
-const hist = [];                     // last few checkout looks, for a steady bill
 let mode = 'checkout';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -67,9 +66,9 @@ const stored = (it) => ({ id: it.id, name: it.name, price: it.price, legacyThumb
 async function saveItem(it) {
   try { await idb('items', (s) => s.put(stored(it)), true); }
   catch (e) { toast('Could not save (browser storage full?): ' + e.message, 5000); }
-  bankDirty = true; committedSig = null;
+  bankDirty = true; resetBill();
 }
-async function deleteItem(it) { await idb('items', (s) => s.delete(it.id), true); bankDirty = true; committedSig = null; }
+async function deleteItem(it) { await idb('items', (s) => s.delete(it.id), true); bankDirty = true; resetBill(); }
 function saveSettings() { localStorage.setItem(LS_KEY, JSON.stringify(state.settings)); }
 
 async function load() {
@@ -203,7 +202,7 @@ async function calibrate() {
   state.bg = await Vision.learnBackground(frameCv, PL, R.set ? R : undefined);
   state.bgRec = { ...packR(state.bg), roi: roiKey(), img: frameCv.toDataURL('image/jpeg', 0.9) };
   await idb('bgs', (s) => s.put(state.bgRec, camId), true);
-  bankDirty = true; hist.length = 0; committedSig = null;
+  bankDirty = true; resetBill();
   hint(''); toast('Empty tray saved ✓');
 }
 // tray area of this camera in frame pixels (whole frame if not set)
@@ -269,25 +268,76 @@ function draw(v) {
     octx.fillStyle = '#000'; octx.fillText(label, x + 6, y + fs);
   }
 }
-function commit(rs) {
-  // one look can be off, so the bill uses the middle value of the last 3 looks
-  hist.push({ counts: rs.reduce((m, r) => (r.item && m.set(r.item.id, (m.get(r.item.id) || 0) + 1), m), new Map()),
-              unk: rs.filter((r) => !r.item).length });
-  if (hist.length > 3) hist.shift();
-  const mid = (a) => { a = [...a].sort((x, y) => x - y); return a[a.length >> 1]; };
-  const lines = []; let total = 0;
-  for (const id of new Set(hist.flatMap((h) => [...h.counts.keys()]))) {
-    const qty = mid(hist.map((h) => h.counts.get(id) || 0)), it = state.items.find((x) => x.id === id);
-    if (qty > 0 && it) { lines.push({ name: it.name, price: it.price, qty }); total += it.price * qty; }
+// ---------------- one final bill ----------------
+// A single look can miss a product or see one twice. So the bill is only made final once the tray
+// has been STILL for a while: every look while it is still is a vote, and each product's quantity
+// is the count most looks agree on. Then the total locks (✓ Final) and stays put until the tray
+// is touched again (the picture changes), and counting starts over.
+const LOCK_LOOKS = 8;               // at least this many still looks before the bill can lock…
+const LOCK_MS = 1800;               // …spread over at least this long
+const AGREE = 0.6;                  // every line of the bill must agree with this share of the looks to lock early
+const GIVE_UP_MS = 6000;            // still but looks keep disagreeing: lock the best vote after this long
+const STILL = 5;                    // picture change between two looks above this = hands on the tray
+const CHANGED = 7;                  // change since the bill locked above this = the tray changed
+const co = { looks: [], since: 0, gray: null, locked: null, lockGray: null };
+function resetBill() { co.looks = []; co.since = 0; co.locked = null; co.lockGray = null; committedSig = null; }
+function trayGray() {               // tiny grey picture of the tray area, to see if anything moved
+  const R = roiRect();
+  grayCtx.drawImage(frameCv, R.x, R.y, R.w, R.h, 0, 0, 32, 24);
+  const d = grayCtx.getImageData(0, 0, 32, 24).data, g = new Float32Array(32 * 24);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+  return g;
+}
+const gdiff = (a, b) => { if (!a || !b) return 99; let m = 0; for (let i = 0; i < a.length; i++) m += Math.abs(a[i] - b[i]); return m / a.length; };
+function vote(looks) {              // most common count of each product; a tie goes to the latest look
+  const mode = (vals) => {
+    const n = new Map(); for (const v of vals) n.set(v, (n.get(v) || 0) + 1);
+    let best = vals[vals.length - 1]; for (const [v, c] of n) if (c > n.get(best)) best = v;
+    return { v: best, agree: n.get(best) / vals.length };
+  };
+  const lines = []; let total = 0, agree = 1;
+  for (const id of new Set(looks.flatMap((h) => [...h.counts.keys()]))) {
+    const m = mode(looks.map((h) => h.counts.get(id) || 0)), it = state.items.find((x) => x.id === id);
+    agree = Math.min(agree, m.agree);
+    if (m.v > 0 && it) { lines.push({ name: it.name, price: it.price, qty: m.v }); total += it.price * m.v; }
   }
+  const u = mode(looks.map((h) => h.unk)); agree = Math.min(agree, u.agree);
   lines.sort((a, b) => a.name.localeCompare(b.name));
-  const unknown = mid(hist.map((h) => h.unk));
-  const sig = JSON.stringify([lines, unknown]);
+  return { items: lines, unknown: u.v, total, agree };
+}
+function commit(rs) {
+  const now = performance.now(), g = trayGray();
+  const mv = gdiff(g, co.gray); co.gray = g;
+  if (co.locked) {                                  // final bill on screen: keep it until the tray changes
+    if (mv <= STILL && gdiff(g, co.lockGray) <= CHANGED) return;
+    co.locked = null; co.lockGray = null; co.looks = [];
+  }
+  if (mv > STILL) { co.looks = []; co.since = now; return showBill(null, 'moving'); }
+  if (!co.looks.length) co.since = now;
+  co.looks.push({ counts: rs.reduce((m, r) => (r.item && m.set(r.item.id, (m.get(r.item.id) || 0) + 1), m), new Map()),
+                  unk: rs.filter((r) => !r.item).length });
+  if (co.looks.length > 20) co.looks.shift();      // a sliding window, so an old bad look ages out
+  const v = vote(co.looks), held = now - co.since;
+  const enough = co.looks.length >= LOCK_LOOKS && held >= LOCK_MS;
+  if (enough && (v.agree >= AGREE || held >= GIVE_UP_MS)) {
+    co.locked = v; co.lockGray = g;
+    return showBill(v, 'final');
+  }
+  showBill(v, 'counting', Math.min(co.looks.length / LOCK_LOOKS, held / LOCK_MS));
+}
+// what the bill card shows: 'moving' (hands on the tray), 'counting' (still, collecting looks), 'final' (locked)
+function showBill(v, phase, progress = 0) {
+  const card = $('.bill');
+  card.dataset.phase = phase;
+  $('#billState').textContent = phase === 'final' ? '✓ Final total' : phase === 'moving' ? 'Counting… keep the tray still' : 'Counting…';
+  $('#billProg').style.width = (phase === 'final' ? 100 : phase === 'moving' ? 0 : Math.round(progress * 100)) + '%';
+  if (!v) return;                                  // while moving, the last numbers stay (dimmed)
+  const sig = JSON.stringify([v.items, v.unknown, phase === 'final']);
   if (sig === committedSig) return;
   committedSig = sig;
-  const bill = { items: lines, unknown, total, currency: state.settings.currency, ts: Date.now() };
+  const bill = { items: v.items, unknown: v.unknown, total: v.total, currency: state.settings.currency, ts: Date.now(), final: phase === 'final' };
   renderBill(bill);
-  if (!serverless) fetch('api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
+  if (phase === 'final' && !serverless) fetch('api/bill', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bill) }).catch(() => {});
 }
 function renderBill(b) {
   $('#total').textContent = money(b.total);
@@ -319,7 +369,7 @@ async function setTrayArea() {
   if (r && r.w > 0.05 && r.h > 0.05) { rois[camId] = r; toast('Tray area saved ✓'); } else { delete rois[camId]; toast('Tray area removed: the whole picture is used'); }
   state.settings.rois = rois; saveSettings();
   if (state.bgRec) { hint('Learning the empty tray for this area…'); await loadBg(); }
-  hist.length = 0; committedSig = null; hint(''); paused = false;
+  resetBill(); hint(''); paused = false;
 }
 
 async function tick() {
@@ -533,7 +583,7 @@ function setMode(m) {
   $('#view-checkout').hidden = mode !== 'checkout';
   $('#view-add').hidden = mode !== 'add';
   $('#calib').hidden = $('#roiBtn').hidden = $('.settings').hidden = mode === 'add';   // tray tools only matter at checkout
-  hist.length = 0; committedSig = null;
+  resetBill();
   document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.mode === mode));
   octx.clearRect(0, 0, overlay.width, overlay.height);
   hint('');
@@ -596,15 +646,16 @@ async function importFile(f) {
 function bindUI() {
   const S = state.settings, match = $('#match');
   match.value = S.match; $('#matchOut').textContent = S.match;
-  match.oninput = () => { S.match = +match.value; $('#matchOut').textContent = S.match; saveSettings(); committedSig = null; };
+  match.oninput = () => { S.match = +match.value; $('#matchOut').textContent = S.match; saveSettings(); resetBill(); };
   $('#showMask').checked = S.showMask; $('#showMask').onchange = (e) => { S.showMask = e.target.checked; saveSettings(); };
+  $('#recount').onclick = () => { resetBill(); showBill(null, 'counting'); };
   $('#calib').onclick = async () => { await pauseLoop(); try { await calibrate(); } finally { paused = false; } };
   $('#camSel').onchange = async (e) => {
     await pauseLoop();
     try {
       await startCam(e.target.value);
       state.settings.camId = camId; saveSettings();
-      hist.length = 0; committedSig = null;
+      resetBill();
       toast(state.bg ? 'Camera changed ✓' : 'Camera changed. In Checkout, press "Calibrate empty tray" once for this camera.');
     } catch (err) { toast('Could not open that camera: ' + err.message); listCams(); }
     finally { paused = false; }

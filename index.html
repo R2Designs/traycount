@@ -52,8 +52,9 @@
   <!-- ============ FLOW 1: CHECKOUT ============ -->
   <aside id="view-checkout" class="view">
     <div class="card bill">
-      <div class="label">Total</div>
+      <div class="billhead"><span class="label">Total</span><span id="billState" class="billstate">Counting…</span><button id="recount" class="link" title="Throw away this total and count the tray again">Count again</button></div>
       <div class="total" id="total">₹0</div>
+      <div class="billbar"><i id="billProg"></i></div>
       <ul id="billList"></ul>
       <div id="phoneLink" class="muted"></div>
     </div>
@@ -62,7 +63,7 @@
       <ol>
         <li>Once, with the tray <b>empty</b>, press <b>Calibrate empty tray</b>, then <b>Set tray area</b> and drag a box around the tray.</li>
         <li>Put the customer's items on the tray. They can touch, but shouldn't hide each other. Camera above, looking down, works best.</li>
-        <li>The total updates by itself. Each product shows its MRP. Orange boxes are things it doesn't know, so add them in <a href="#add">Add stock</a>.</li>
+        <li>Keep the tray still for about 2 seconds: the total turns green with <b>✓ Final total</b> and stays fixed until the tray is touched. Each product shows its MRP. Orange boxes are things it doesn't know, so add them in <a href="#add">Add stock</a>.</li>
       </ol>
     </div>
   </aside>

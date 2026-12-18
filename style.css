@@ -145,3 +145,15 @@ button.link.small{font-size:12px;padding:4px 0}
   .shots img{width:48px;height:48px}
   #toast{bottom:16px;max-width:calc(100% - 24px)}
 }
+
+/* one final bill: counting → ✓ final */
+.billhead{display:flex;align-items:center;gap:10px}
+.billstate{font-size:12px;color:var(--muted);flex:1}
+.bill[data-phase=final] .billstate{color:#22c55e;font-weight:600}
+.bill .total{transition:opacity .2s,color .2s}
+.bill[data-phase=counting] .total,.bill[data-phase=moving] .total,.bill[data-phase=counting] #billList,.bill[data-phase=moving] #billList{opacity:.45}
+.bill[data-phase=final] .total{color:#22c55e}
+.billbar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin:2px 0 8px}
+.billbar i{display:block;height:100%;width:0;background:var(--acc);transition:width .15s}
+.bill[data-phase=final] .billbar i{background:#22c55e}
+button.link{background:none;border:0;padding:0;color:var(--muted);font-size:12px;text-decoration:underline;cursor:pointer}
