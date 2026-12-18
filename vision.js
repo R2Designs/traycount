@@ -129,8 +129,8 @@ const Vision = (() => {
     return { R, n, fgShare };
   }
   // empty tray → background squares
-  async function learnBackground(src, longSide, cap = 900) {
-    const f = await features(prep(src, longSide));
+  async function learnBackground(src, longSide, rect, cap = 900) {
+    const f = await features(prep(src, longSide, rect));
     return pick(f.F, [...Array(f.gw * f.gh).keys()], cap);
   }
 

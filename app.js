@@ -10,7 +10,7 @@
   re-learn your products by itself: no need to add them again.
 */
 const D = Vision.D;
-const PL = 588;                      // checkout: the camera picture's long side is shrunk to this many pixels
+const PL = 588;                      // checkout: the tray area (or whole picture) is resized so its long side is this many pixels
 const LS_KEY = 'traycount.v2';       // settings (small) live in localStorage; products in IndexedDB
 
 const $ = (s) => document.querySelector(s);
@@ -137,9 +137,22 @@ async function startCam(deviceId) {
   await video.play();
   overlay.width = frameCv.width = video.videoWidth; overlay.height = frameCv.height = video.videoHeight;
   // each camera has its own empty-tray picture (MacBook camera and iPhone see the tray differently)
-  const b = await idb('bgs', (s) => s.get(camId)).catch(() => null);
-  state.bg = b && b.v === Vision.VERSION ? unpackR(b) : null;
-  bankDirty = true;
+  state.bg = null; bankDirty = true;
+  state.bgRec = await idb('bgs', (s) => s.get(camId)).catch(() => null);
+  if (Vision.ready) await loadBg();
+}
+// background squares for this camera + tray area. The empty-tray photo itself is kept, so when you
+// change the tray area it is simply learned again (no need to empty the tray).
+const roiKey = () => JSON.stringify((state.settings.rois || {})[camId] || null);
+async function loadBg() {
+  const b = state.bgRec; state.bg = null; bankDirty = true;
+  if (!b) return;
+  if (b.v === Vision.VERSION && b.roi === roiKey()) { state.bg = unpackR(b); return; }
+  if (!b.img) return;                                   // very old calibration: needs a new one
+  const R = roiRect();
+  state.bg = await Vision.learnBackground(await imgFrom(b.img), PL, R.set ? R : undefined);
+  state.bgRec = { ...b, ...packR(state.bg), roi: roiKey() };
+  await idb('bgs', (s) => s.put(state.bgRec, camId), true);
 }
 async function listCams() {
   const sel = $('#camSel');
@@ -157,8 +170,10 @@ async function calibrate() {
   if (!video.videoWidth || !Vision.ready) return;
   hint('Calibrating… keep the tray empty');
   snap();
-  state.bg = await Vision.learnBackground(frameCv, PL);
-  await idb('bgs', (s) => s.put(packR(state.bg), camId), true);
+  const R = roiRect();
+  state.bg = await Vision.learnBackground(frameCv, PL, R.set ? R : undefined);
+  state.bgRec = { ...packR(state.bg), roi: roiKey(), img: frameCv.toDataURL('image/jpeg', 0.9) };
+  await idb('bgs', (s) => s.put(state.bgRec, camId), true);
   bankDirty = true; hist.length = 0; committedSig = null;
   hint(''); toast('Empty tray saved ✓');
 }
@@ -173,8 +188,9 @@ async function detect() {
   if (bankDirty) rebuildBank();
   if (!state.items.some((it) => it.photos.length)) { draw(null); return hint('No products yet. Add them in the "Add stock" tab.'); }
   if (!state.bg) { draw(null); commit([]); return hint('Press "Calibrate empty tray" once, with the tray empty.'); }
-  const R = roiRect(), k = Math.max(R.w, R.h) / Math.max(frameCv.width, frameCv.height);
-  const c = Vision.prep(frameCv, PL * k, R);
+  // the tray area is enlarged to PL pixels, so even small products get enough squares
+  const R = roiRect();
+  const c = Vision.prep(frameCv, PL, R.set ? R : undefined);
   const f = await Vision.features(c), sc = await Vision.score(f);
   const a = Vision.analyse(f, sc, { minTop: state.settings.match });
   const sx = R.w / c.width * 14, sy = R.h / c.height * 14;
@@ -206,14 +222,22 @@ function draw(v) {
   }
   const fs = Math.max(14, overlay.width / 60);
   octx.font = `600 ${fs}px -apple-system, sans-serif`;
+  const placed = [];                            // label rectangles already drawn
   for (const r of v.results) {
     const c = r.item ? '#22c55e' : '#f59e0b';
     octx.strokeStyle = c; octx.lineWidth = lw * 1.5;
     octx.strokeRect(r.box.x, r.box.y, r.box.w, r.box.h);
+  }
+  for (const r of v.results) {
+    const c = r.item ? '#22c55e' : '#f59e0b';
     const label = r.item ? `${r.item.name} · MRP ${money(r.item.price)}` : `Not recognised${r.guess ? ` (${r.guess.name}?)` : ''}`;
-    const tw = octx.measureText(label).width + 12, ty = Math.max(0, r.box.y - fs - 8);
-    octx.fillStyle = c; octx.fillRect(r.box.x, ty, tw, fs + 8);
-    octx.fillStyle = '#000'; octx.fillText(label, r.box.x + 6, ty + fs);
+    const tw = octx.measureText(label).width + 12, th = fs + 8;
+    let x = Math.min(r.box.x, overlay.width - tw), y = Math.max(0, r.box.y - th);
+    // move down until it doesn't cover another label
+    for (let k = 0; k < 20 && placed.some((p) => x < p.x + p.w && p.x < x + tw && y < p.y + p.h && p.y < y + th); k++) y += th + 2;
+    placed.push({ x, y, w: tw, h: th });
+    octx.fillStyle = c; octx.fillRect(x, y, tw, th);
+    octx.fillStyle = '#000'; octx.fillText(label, x + 6, y + fs);
   }
 }
 function commit(rs) {
@@ -265,6 +289,7 @@ async function setTrayArea() {
   const rois = { ...(state.settings.rois || {}) };
   if (r && r.w > 0.05 && r.h > 0.05) { rois[camId] = r; toast('Tray area saved ✓'); } else { delete rois[camId]; toast('Tray area removed: the whole picture is used'); }
   state.settings.rois = rois; saveSettings();
+  if (state.bgRec) { hint('Learning the empty tray for this area…'); await loadBg(); }
   hist.length = 0; committedSig = null; hint(''); paused = false;
 }
 
@@ -530,6 +555,7 @@ async function main() {
   try {
     const dev = await modelP;
     await learnMissing();
+    await loadBg();
     rebuildBank();
     setStatus(`Ready · ${dev === 'webgpu' ? 'GPU' : 'CPU'} · runs entirely in this browser`);
   } catch (e) {
