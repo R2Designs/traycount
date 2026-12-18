@@ -105,3 +105,43 @@ button.link.small{font-size:12px;padding:4px 0}
 #overlay.drawing{cursor:crosshair;touch-action:none}
 .acts .warn{color:#f59e0b}
 .slot{background-size:contain}
+/* ---- guided Add stock ---- */
+.stage.flash::after{content:"";position:absolute;inset:0;background:#fff;opacity:0;animation:flash .35s ease-out;pointer-events:none}
+@keyframes flash{0%{opacity:.55}100%{opacity:0}}
+.bigprompt{position:absolute;left:50%;top:14px;transform:translateX(-50%);max-width:calc(100% - 24px);background:rgba(0,0,0,.72);color:#fff;padding:10px 16px;border-radius:10px;font-size:18px;font-weight:700;text-align:center;pointer-events:none}
+.bigprompt:empty{display:none}
+.bigprompt.good{color:#86efac}
+.bigprompt.done{background:rgba(22,101,52,.9);color:#fff;font-size:22px}
+.shots{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.shots:empty{display:none}
+.shots img{width:56px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+.step .tip{margin:6px 0 0}
+.row.wrap{flex-wrap:wrap}
+#wSave{margin-top:4px}
+/* ---- phones ---- */
+@media (max-width:700px){
+  body{font-size:15px}
+  header{padding:8px 10px;gap:8px}
+  h1{font-size:16px}
+  .tabs{flex:1;order:3;flex-basis:100%}
+  .tabs a{flex:1;text-align:center;padding:10px 6px}
+  #status{flex-basis:auto;font-size:11px;text-align:right}
+  main{padding:8px;gap:10px}
+  /* camera never taller than ~half the screen, so the bill / steps stay in view */
+  .stage{max-width:calc(52vh * var(--ar, 1.78));margin:0 auto}
+  .controls{gap:8px;margin-top:8px}
+  .controls button,.controls select{padding:10px 12px}
+  #camSel{flex:1;min-width:0}
+  .settings{flex-basis:100%}
+  aside,.view{gap:10px}
+  .card{padding:12px}
+  .total{font-size:36px}
+  .help{display:none}
+  input,select{font-size:16px}          /* stops iPhone zooming in when you tap a field */
+  #invList .fields{grid-template-columns:1fr 76px}
+  #invList .acts button{padding:8px 12px;font-size:13px}
+  .bigprompt{font-size:16px;top:8px}
+  .bigprompt.done{font-size:19px}
+  .shots img{width:48px;height:48px}
+  #toast{bottom:16px;max-width:calc(100% - 24px)}
+}

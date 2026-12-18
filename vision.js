@@ -18,7 +18,11 @@ const Vision = (() => {
   const TJS = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
   const P = 14, D = 384, REG = 5;                // patch size, numbers per patch, CLS + 4 register tokens
   const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
-  const REF_SIDES = [420, 588, 820];             // product photo is learned at these sizes (long side, px)
+  // Phones have far less memory: an 820-px picture makes the model use several hundred MB at once,
+  // and Safari closes the tab. So on phones and tablets product photos are learned at 2 sizes, not 3.
+  const MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+  const REF_SIDES = MOBILE ? [420, 588] : [420, 588, 820];   // product photo is learned at these sizes (long side, px)
+  const QUICK = MOBILE ? 336 : 392;              // Add stock: quick low-res look while you show the product
   const VERSION = 'dinov2r-s/1';                 // stored features are tied to this; change → recompute
   let model = null, T = null, device = 'wasm';
 
@@ -95,12 +99,15 @@ const Vision = (() => {
 
   // Which squares of a product photo are the product? Background = the left and right edges of the photo
   // (keep the product away from the sides). Squares unlike any edge square, biggest connected group.
-  function foreground(f) {
-    const { gw, gh, F } = f, b = Math.max(2, Math.floor(gw / 8)), bg = [];
-    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) if (x < b || x >= gw - b) bg.push(y * gw + x);
+  // all=true (camera shots in Add stock): the top and bottom edges count as background too, so a hand
+  // holding the product from below is mostly left out instead of being learned as part of the product.
+  function foreground(f, all = false) {
+    const { gw, gh, F } = f, b = Math.max(2, Math.floor(gw / 8)), bv = all ? Math.max(2, Math.floor(gh / 8)) : 0, bg = [];
+    const border = (x, y) => x < b || x >= gw - b || y < bv || y >= gh - bv;
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) if (border(x, y)) bg.push(y * gw + x);
     const m = new Uint8Array(gw * gh);
     for (let i = 0; i < gw * gh; i++) {
-      const x = i % gw; if (x < b || x >= gw - b) continue;
+      if (border(i % gw, (i / gw) | 0)) continue;
       let mx = -1; for (const j of bg) { const s = dot(F, i, F, j); if (s > mx) mx = s; }
       m[i] = mx < 0.55 ? 1 : 0;
     }
@@ -117,16 +124,34 @@ const Vision = (() => {
     return R;
   }
   // a product photo → its product squares at 3 sizes (one Float32Array, rows of 384) + how many
-  async function learnPhoto(src, cap = 160) {
+  async function learnPhoto(src, cap = 160, all = false) {
     const parts = []; let fgShare = 0;
     for (const L of REF_SIDES) {
-      const f = await features(prep(src, L)), idx = foreground(f);
+      const f = await features(prep(src, L)), idx = foreground(f, all);
       if (L === 588) fgShare = idx.length / (f.gw * f.gh);
       parts.push(pick(f.F, idx, cap));
     }
     const n = parts.reduce((s, p) => s + p.length / D, 0), R = new Float32Array(n * D);
     let o = 0; for (const p of parts) { R.set(p, o); o += p.length; }
     return { R, n, fgShare };
+  }
+  // Add stock: a quick low-res look at the camera. Is a product in the middle of the picture, and which
+  // squares are it? → { ok, why, share, box (0..1 of the picture), R: up to 120 product squares }
+  async function quickLook(src) {
+    const f = await features(prep(src, QUICK)), idx = foreground(f, true), { gw, gh } = f;
+    const share = idx.length / (gw * gh);
+    let x0 = gw, y0 = gh, x1 = 0, y1 = 0;
+    for (const i of idx) { const x = i % gw, y = (i / gw) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    const box = idx.length ? { x: x0 / gw, y: y0 / gh, w: (x1 - x0 + 1) / gw, h: (y1 - y0 + 1) / gh } : null;
+    const why = share < 0.03 ? 'none' : share > 0.6 ? 'big' : null;
+    return { ok: !why, why, share, box, R: pick(f.F, idx, 120) };
+  }
+  // how well squares A are explained by squares B: for each A square its best match in B, averaged
+  function coverage(A, B) {
+    const na = A.length / D, nb = B.length / D; if (!na || !nb) return 0;
+    let t = 0;
+    for (let i = 0; i < na; i++) { let mx = -1; for (let j = 0; j < nb; j++) { const s = dot(A, i, B, j); if (s > mx) mx = s; } t += mx; }
+    return t / na;
   }
   // empty tray → background squares
   async function learnBackground(src, longSide, rect, cap = 900) {
@@ -202,6 +227,6 @@ const Vision = (() => {
     return { found, lab, gw, gh };
   }
 
-  return { init, prep, features, learnPhoto, learnBackground, setBank, score, analyse, foreground,
-           get device() { return device; }, get ready() { return !!model; }, VERSION, D };
+  return { init, prep, features, learnPhoto, learnBackground, quickLook, coverage, setBank, score, analyse, foreground,
+           get device() { return device; }, get ready() { return !!model; }, VERSION, D, MOBILE };
 })();

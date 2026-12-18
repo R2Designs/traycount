@@ -21,6 +21,7 @@
     <div class="stage">
       <video id="video" playsinline muted></video>
       <canvas id="overlay"></canvas>
+      <div id="bigPrompt" class="bigprompt"></div>
       <div id="hint" class="hint"></div>
     </div>
     <div class="controls">
@@ -70,29 +71,38 @@
   <aside id="view-add" class="view" hidden>
     <div class="card wizard">
       <h2>Add a product</h2>
-      <div id="capState" class="capstate"></div>
-      <div class="slots">
-        <div class="slotwrap">
-          <button id="slot-front" class="slot" title="Click to retake with the camera, or drop a photo here"><span>Front</span></button>
-          <button id="up-front" class="link small">⬆ Upload front</button>
+      <ol class="steps"><li id="sp-front">Front</li><li id="sp-back">Back</li><li id="sp-details">Name &amp; MRP</li></ol>
+
+      <div id="st-idle" class="step">
+        <p class="muted">Hold the product up to the camera, or put it on a plain table or the empty tray, in the middle of the picture. The app takes the photos by itself: 2–3 of the front, then 2–3 of the back.</p>
+        <button id="wStart" class="primary big">📷 Add a product</button>
+        <button id="wUpload" class="link">or upload photos instead</button>
+      </div>
+
+      <div id="st-cap" class="step" hidden>
+        <div id="capState" class="capstate"></div>
+        <div class="confrow"><span class="muted">Confidence</span><div id="confBar" class="confbar"><span></span></div><span id="confPct">0%</span></div>
+        <div id="shots" class="shots"></div>
+        <p class="muted tip">Keep it inside the dashed box. When it says so, turn it a little so it sees another angle.</p>
+        <div class="row wrap">
+          <button id="wShot">📷 Take photo now</button>
+          <button id="wSkip" hidden>Skip the back</button>
+          <button id="wCancel" class="danger">Cancel</button>
         </div>
-        <div class="slotwrap">
-          <button id="slot-back" class="slot" title="Click to retake with the camera, or drop a photo here"><span>Back</span></button>
-          <button id="up-back" class="link small">⬆ Upload back</button>
+      </div>
+
+      <div id="st-details" class="step" hidden>
+        <div id="learnState" class="capstate"></div>
+        <div id="shots2" class="shots"></div>
+        <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g" autocomplete="off" enterkeyhint="next"></label>
+        <label class="field">MRP (₹) <input id="wPrice" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00" enterkeyhint="done"></label>
+        <button id="wSave" class="primary big">✓ Save product</button>
+        <div class="row">
+          <button id="wRetake">Retake photos</button>
+          <button id="wCancel2" class="danger">Cancel</button>
         </div>
       </div>
-      <div class="shotrow">
-        <button id="wShot" class="primary big">📷 Take front photo</button>
-        <button id="wUpload" class="big">⬆ Upload photos</button>
-      </div>
-      <input type="file" id="wFile" accept="image/*" hidden>
-      <div id="dupNote" class="dup" hidden></div>
-      <label class="field">Product name <input id="wName" placeholder="e.g. Tata Tea Gold 250 g" autocomplete="off"></label>
-      <label class="field">MRP (₹) <input id="wPrice" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0.00"></label>
-      <div class="row">
-        <button id="wSave" class="primary">✓ Save product</button>
-        <button id="wRetake">Start over</button>
-      </div>
+      <input type="file" id="wFile" accept="image/*" multiple hidden>
     </div>
 
     <div class="card">
