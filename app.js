@@ -11,6 +11,7 @@
 */
 const D = Vision.D;
 const PL = 588;                      // checkout: the tray area (or whole picture) is resized so its long side is this many pixels
+const DEFAULTS_VERSION = 1;          // bump when defaults.json changes, so every device picks up new products
 const LS_KEY = 'traycount.v2';       // settings (small) live in localStorage; products in IndexedDB
 
 const $ = (s) => document.querySelector(s);
@@ -90,6 +91,27 @@ async function load() {
     mergeDuplicates();
     for (const it of state.items) await saveItem(it);
   }
+  // first visit on this device (or after the bundled list changes): add the bundled products
+  if (state.settings.defaultsSeen !== DEFAULTS_VERSION) {
+    try { await addDefaults(); state.settings.defaultsSeen = DEFAULTS_VERSION; saveSettings(); }
+    catch (e) { console.warn('bundled products not loaded', e); }
+  }
+}
+// Products that ship with the app (defaults.json, same format as Back up). Adds the ones this browser
+// doesn't have yet; never touches products already here. Photos are learned later by learnMissing().
+async function addDefaults() {
+  const r = await fetch('defaults.json', { cache: 'no-cache' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const d = await r.json(), have = new Set(state.items.map((x) => x.id));
+  let n = 0;
+  for (const o of d.items || []) {
+    if (have.has(o.id)) continue;
+    const it = { id: o.id, name: o.name, price: +o.price || 0, legacyThumb: null,
+      photos: (o.photos || []).map((p) => ({ side: p.side || 'front', src: p.src })) };
+    state.items.push(it); await saveItem(it); n++;
+  }
+  mergeDuplicates();
+  return n;
 }
 // Products saved twice with the same name and price become one product (photos combined).
 function mergeDuplicates() {
@@ -522,6 +544,17 @@ function bindUI() {
     const out = { app: 'traycount', v: 2, items: state.items.map((it) => ({ id: it.id, name: it.name, price: it.price, photos: it.photos.map(({ side, src }) => ({ side, src })) })) };
     const file = new File([JSON.stringify(out)], 'traycount-products.json', { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+  };
+  $('#defaultsBtn').onclick = async () => {
+    await pauseLoop();
+    try {
+      const n = await addDefaults();
+      if (!n) { toast('All built-in products are already here ✓'); return; }
+      await learnMissing(); rebuildBank(); renderInv();
+      setStatus(`Ready · ${Vision.device === 'webgpu' ? 'GPU' : 'CPU'} · runs entirely in this browser`);
+      toast(`Added ${n} built-in products ✓`);
+    } catch (err) { toast('Could not load the built-in products: ' + err.message, 5000); }
+    finally { paused = false; }
   };
   $('#importFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;

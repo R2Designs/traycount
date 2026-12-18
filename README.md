@@ -6,6 +6,7 @@ Phone: open the "Phone display" URL it prints (same Wi-Fi). It only shows the bi
 | File | What it does |
 |---|---|
 | index.html / app.js / vision.js / style.css | Two screens: **Checkout** (`#checkout`: tray → bill) and **Add stock** (`#add`: hold the product up to the MacBook camera → take (or upload) a front photo and a back photo → type name & MRP → save) |
+| defaults.json | Built-in products (names, MRPs, photos; same format as Back up). Added by themselves the first time the app opens on a device. To change them: Back up in the app, replace this file, and bump `DEFAULTS_VERSION` in app.js |
 | display.html | Bill screen for the phone |
 | server.py | Serves the files and passes the current bill to the phone (stdlib only) |
 
