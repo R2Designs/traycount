@@ -277,15 +277,27 @@ const LOCK_LOOKS = 8;               // at least this many still looks before the
 const LOCK_MS = 1800;               // …spread over at least this long
 const AGREE = 0.6;                  // every line of the bill must agree with this share of the looks to lock early
 const GIVE_UP_MS = 6000;            // still but looks keep disagreeing: lock the best vote after this long
-const STILL = 5;                    // picture change between two looks above this = hands on the tray
-const CHANGED = 7;                  // change since the bill locked above this = the tray changed
-const co = { looks: [], since: 0, gray: null, locked: null, lockGray: null };
-function resetBill() { co.looks = []; co.since = 0; co.locked = null; co.lockGray = null; committedSig = null; }
-function trayGray() {               // tiny grey picture of the tray area, to see if anything moved
+const SURE = 10, SURE_AGREE = 0.8;  // backup: the last 10 looks give the same bill (even if the picture seems to move): lock
+const STILL = 4;                    // picture change between two looks above this (and above the camera's own flicker) = hands on the tray
+const CHANGED = 6;                  // change since the bill locked above this = the tray changed
+const co = { looks: [], recent: [], after: [], mvs: [], since: 0, gray: null, locked: null, lockGray: null, changedN: 0 };
+function resetBill() { Object.assign(co, { looks: [], recent: [], after: [], since: 0, locked: null, lockGray: null, changedN: 0 }); committedSig = null; }
+// tiny grey picture of the tray area, to see if anything moved. Shrunk smoothly (a straight jump to 32×24 picks
+// single pixels, and camera grain then looks like movement), and with the overall brightness taken out
+// (the camera keeps adjusting its exposure).
+const g1 = document.createElement('canvas'); g1.width = 256; g1.height = 192;
+const g1x = g1.getContext('2d', { willReadFrequently: true });
+function trayGray() {
   const R = roiRect();
-  grayCtx.drawImage(frameCv, R.x, R.y, R.w, R.h, 0, 0, 32, 24);
-  const d = grayCtx.getImageData(0, 0, 32, 24).data, g = new Float32Array(32 * 24);
-  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+  g1x.imageSmoothingEnabled = true; g1x.imageSmoothingQuality = 'high';
+  g1x.drawImage(frameCv, R.x, R.y, R.w, R.h, 0, 0, 256, 192);
+  const d = g1x.getImageData(0, 0, 256, 192).data, g = new Float32Array(32 * 24);
+  for (let y = 0; y < 192; y++) for (let x = 0; x < 256; x++) {
+    const j = (y * 256 + x) * 4;
+    g[(y >> 3) * 32 + (x >> 3)] += (0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]) / 64;
+  }
+  let mean = 0; for (const v of g) mean += v; mean /= g.length;
+  for (let i = 0; i < g.length; i++) g[i] -= mean;
   return g;
 }
 const gdiff = (a, b) => { if (!a || !b) return 99; let m = 0; for (let i = 0; i < a.length; i++) m += Math.abs(a[i] - b[i]); return m / a.length; };
@@ -305,33 +317,51 @@ function vote(looks) {              // most common count of each product; a tie 
   lines.sort((a, b) => a.name.localeCompare(b.name));
   return { items: lines, unknown: u.v, total, agree };
 }
+const sigOf = (v) => JSON.stringify([v.items.map((l) => [l.name, l.qty]), v.unknown]);
 function commit(rs) {
   const now = performance.now(), g = trayGray();
   const mv = gdiff(g, co.gray); co.gray = g;
+  // how much this camera flickers by itself: the quieter looks of the last few seconds
+  if (mv < 99) { co.mvs.push(mv); if (co.mvs.length > 15) co.mvs.shift(); }
+  const noise = co.mvs.length >= 5 ? [...co.mvs].sort((x, y) => x - y)[co.mvs.length >> 2] : 0;
+  const moving = mv > Math.max(STILL, noise * 3);
+  const look = { counts: rs.reduce((m, r) => (r.item && m.set(r.item.id, (m.get(r.item.id) || 0) + 1), m), new Map()),
+                 unk: rs.filter((r) => !r.item).length };
+  co.recent.push(look); if (co.recent.length > SURE) co.recent.shift();
+  co.dbg = `picture change ${mv.toFixed(1)} (still below ${Math.max(STILL, noise * 3).toFixed(1)})`;
+
   if (co.locked) {                                  // final bill on screen: keep it until the tray changes
-    if (mv <= STILL && gdiff(g, co.lockGray) <= CHANGED) return;
-    co.locked = null; co.lockGray = null; co.looks = [];
+    co.after.push(look); if (co.after.length > 6) co.after.shift();
+    const changed = gdiff(g, co.lockGray) > Math.max(CHANGED, noise * 4);
+    co.changedN = changed ? co.changedN + 1 : 0;
+    const v2 = co.after.length >= 6 ? vote(co.after) : null;
+    const billChanged = v2 && v2.agree >= SURE_AGREE && sigOf(v2) !== sigOf(co.locked);
+    if (co.changedN < 2 && !billChanged) return;   // one odd look (a flicker) doesn't unlock
+    co.locked = null; co.lockGray = null; co.after = []; co.looks = []; co.changedN = 0; co.recent = [look];
   }
-  if (mv > STILL) { co.looks = []; co.since = now; return showBill(null, 'moving'); }
+  if (moving) {
+    co.looks = []; co.since = now;
+    return showBill(vote(co.recent.slice(-3)), 'moving');
+  }
   if (!co.looks.length) co.since = now;
-  co.looks.push({ counts: rs.reduce((m, r) => (r.item && m.set(r.item.id, (m.get(r.item.id) || 0) + 1), m), new Map()),
-                  unk: rs.filter((r) => !r.item).length });
+  co.looks.push(look);
   if (co.looks.length > 20) co.looks.shift();      // a sliding window, so an old bad look ages out
   const v = vote(co.looks), held = now - co.since;
   const enough = co.looks.length >= LOCK_LOOKS && held >= LOCK_MS;
-  if (enough && (v.agree >= AGREE || held >= GIVE_UP_MS)) {
-    co.locked = v; co.lockGray = g;
-    return showBill(v, 'final');
-  }
+  const sure = co.recent.length >= SURE && vote(co.recent);
+  if (enough && (v.agree >= AGREE || held >= GIVE_UP_MS)) return lockBill(v, g);
+  if (sure && sure.agree >= SURE_AGREE) return lockBill(sure, g);
   showBill(v, 'counting', Math.min(co.looks.length / LOCK_LOOKS, held / LOCK_MS));
 }
+function lockBill(v, g) { co.locked = v; co.lockGray = g; co.after = []; co.changedN = 0; showBill(v, 'final'); }
 // what the bill card shows: 'moving' (hands on the tray), 'counting' (still, collecting looks), 'final' (locked)
 function showBill(v, phase, progress = 0) {
   const card = $('.bill');
   card.dataset.phase = phase;
   $('#billState').textContent = phase === 'final' ? '✓ Final total' : phase === 'moving' ? 'Counting… keep the tray still' : 'Counting…';
   $('#billProg').style.width = (phase === 'final' ? 100 : phase === 'moving' ? 0 : Math.round(progress * 100)) + '%';
-  if (!v) return;                                  // while moving, the last numbers stay (dimmed)
+  $('#billState').title = co.dbg || '';
+  if (!v) return;
   const sig = JSON.stringify([v.items, v.unknown, phase === 'final']);
   if (sig === committedSig) return;
   committedSig = sig;
